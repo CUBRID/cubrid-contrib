@@ -497,16 +497,59 @@ rec_real (const char *tok)
   return v;
 }
 
-/* a decimal integer token, the whole of it; anything else is damaged */
+/* a decimal integer token, the whole of it, in [lo, hi]; anything else is
+ * damaged (a value is never cut to fit its field) */
 static long
-rec_long (const char *tok)
+rec_num (const char *tok, long lo, long hi)
 {
   char *end;
   long v;
 
   errno = 0;
   v = strtol (tok, &end, 10);
-  if (errno != 0 || end == tok || *end != '\0')
+  if (errno != 0 || end == tok || *end != '\0' || v < lo || v > hi)
+    {
+      rec_bad ();
+    }
+  return v;
+}
+
+static long
+rec_long (const char *tok)
+{
+  return rec_num (tok, LONG_MIN, LONG_MAX);
+}
+
+static int
+rec_int (const char *tok)
+{
+  return (int) rec_num (tok, INT_MIN, INT_MAX);
+}
+
+static uint32_t
+rec_u32 (const char *tok)
+{
+  return (uint32_t) rec_num (tok, 0, UINT32_MAX);
+}
+
+/* a thread slot (an entry of the thread table) or -1 */
+static int
+rec_slot (const char *tok)
+{
+  return (int) rec_num (tok, -1, THR_MAX - 1);
+}
+
+/* an unsigned 64-bit token of digits only (strtoull also takes a sign,
+ * spaces and 0x) */
+static unsigned long long
+rec_u64 (const char *tok, int base)
+{
+  const char *digits = base == 16 ? "0123456789abcdefABCDEF" : "0123456789";
+  unsigned long long v;
+
+  errno = 0;
+  v = strtoull (tok, NULL, base);
+  if (tok[0] == '\0' || tok[strspn (tok, digits)] != '\0' || errno != 0)
     {
       rec_bad ();
     }
@@ -601,15 +644,15 @@ view_replay_open (const char *path, VIEW_HDR * h)
     {
       rec_bad ();
     }
-  h->pid = atoi (tok[1]);
-  h->live = atoi (tok[2]);
-  h->hz = atoi (tok[3]);
+  h->pid = rec_int (tok[1]);
+  h->live = (int) rec_num (tok[2], 0, 1);
+  h->hz = rec_int (tok[3]);
   h->interval = rec_real (tok[4]);
-  h->thr_count = atoi (tok[5]);
-  h->degraded = (unsigned) strtoul (tok[6], NULL, 10);
-  h->lo.stride = atoi (tok[7]);
-  h->lo.count = atoi (tok[8]);
-  h->lo.off_stats = atoi (tok[9]);
+  h->thr_count = (int) rec_num (tok[5], 0, THR_MAX);
+  h->degraded = rec_u32 (tok[6]);
+  h->lo.stride = rec_int (tok[7]);
+  h->lo.count = rec_int (tok[8]);
+  h->lo.off_stats = rec_int (tok[9]);
   rec_unescape (tok[10], h->db, sizeof (h->db));
   rec_unescape (tok[11], h->lib, sizeof (h->lib));
   rec_unescape (tok[12], h->tran_refused, sizeof (h->tran_refused));
@@ -627,7 +670,7 @@ view_replay_open (const char *path, VIEW_HDR * h)
 static unsigned long long
 hex (const char *s)
 {
-  return strtoull (s, NULL, 16);
+  return rec_u64 (s, 16);
 }
 
 /* one frame being read: rows seen, identity keyframe flag, frame state */
@@ -675,15 +718,15 @@ rd_F (char **tok, int n, REC_RD * rd)
    * (up to 9 windows back) never points before frame 0 */
   view.seq = VERDICT_HISTORY + rec_seq++;
   view.ts = rec_long (tok[1]);
-  view.count = atoi (tok[2]);
-  view.st.samples = atoi (tok[3]);
+  view.count = rec_int (tok[2]);
+  view.st.samples = rec_int (tok[3]);
   view.dt = rec_real (tok[4]);
-  view.tran_avail = atoi (tok[5]);
-  view.cid_locked = atoi (tok[6]);
-  view.has_trid = atoi (tok[7]);
-  view.ntran = atoi (tok[8]);
-  view.pool_state = atoi (tok[9]);
-  view.pool_truncated = atoi (tok[10]);
+  view.tran_avail = rec_int (tok[5]);
+  view.cid_locked = rec_int (tok[6]);
+  view.has_trid = rec_int (tok[7]);
+  view.ntran = rec_int (tok[8]);
+  view.pool_state = rec_int (tok[9]);
+  view.pool_truncated = rec_int (tok[10]);
   /* the recording system's UTC offset; a frame without it (records made
    * before it was written) is shown as UTC */
   view.has_tz = n == 12;
@@ -739,7 +782,7 @@ static void
 rd_C (char **tok, int n, REC_RD * rd)
 {
   uint32_t pn, pw;
-  int i = atoi (tok[1]);
+  int i = rec_int (tok[1]);
   CS_ROW *r;
 
   (void) n;
@@ -749,31 +792,32 @@ rd_C (char **tok, int n, REC_RD * rd)
       rec_bad ();
     }
   r = &view.rows[i];
-  r->rwlock = atoi (tok[2]);
-  r->wr = (uint32_t) strtoul (tok[3], NULL, 10);
-  r->ww = (uint32_t) strtoul (tok[4], NULL, 10);
-  r->tran = atoi (tok[5]);
+  r->rwlock = rec_int (tok[2]);
+  r->wr = rec_u32 (tok[3]);
+  r->ww = rec_u32 (tok[4]);
+  r->tran = rec_int (tok[5]);
   r->owner = hex (tok[6]);
   r->wq = hex (tok[7]);
-  r->has_stats = atoi (tok[8]);
-  r->nenter = (uint32_t) strtoul (tok[9], NULL, 10);
-  r->nwait = (uint32_t) strtoul (tok[10], NULL, 10);
-  r->nreenter = (uint32_t) strtoul (tok[11], NULL, 10);
+  r->has_stats = (int) rec_num (tok[8], 0, 1);
+  r->nenter = rec_u32 (tok[9]);
+  r->nwait = rec_u32 (tok[10]);
+  r->nreenter = rec_u32 (tok[11]);
   r->total_ms = rec_real (tok[12]);
   r->max_ms = rec_real (tok[13]);
-  view.st.occ[i] = atoi (tok[14]);
-  view.st.wai[i] = atoi (tok[15]);
-  view.st.seen_tran[i] = atoi (tok[16]);
+  /* samples of the window: at most all of them */
+  view.st.occ[i] = (int) rec_num (tok[14], 0, view.st.samples);
+  view.st.wai[i] = (int) rec_num (tok[15], 0, view.st.samples);
+  view.st.seen_tran[i] = rec_int (tok[16]);
   view.st.seen_owner[i] = hex (tok[17]);
   view.st.seen_wq[i] = hex (tok[18]);
-  pn = (uint32_t) strtoul (tok[19], NULL, 10);
-  pw = (uint32_t) strtoul (tok[20], NULL, 10);
+  pn = rec_u32 (tok[19]);
+  pw = rec_u32 (tok[20]);
   rec_unescape (tok[21], r->name, sizeof (r->name));
   view.prev[i] = *r;    /* as view_capture builds it */
   view.prev[i].nenter = pn;
   view.prev[i].nwait = pw;
   view.prev[i].total_ms = rec_real (tok[22]);
-  view.st.seen_cpid[i] = atoi (tok[23]);
+  view.st.seen_cpid[i] = rec_int (tok[23]);
   rd->seen[i] = 1;
   rd->nrows++;
 }
@@ -787,19 +831,19 @@ rd_I (char **tok, int n, REC_RD * rd)
   (void) n;
   (void) rd;
 
-  if (view.nident > 0 && atoi (tok[1]) <= view.ident[view.nident - 1].idx)
+  if (view.nident > 0 && rec_int (tok[1]) <= view.ident[view.nident - 1].idx)
     {
       rec_bad ();
     }
   memset (&id, 0, sizeof (id));
-  id.cpid = atoi (tok[3]);
+  id.cpid = rec_int (tok[3]);
   rec_unescape (tok[4], id.info, sizeof (id.info));
   rec_unescape (tok[5], id.user, sizeof (id.user));
   rec_unescape (tok[6], id.program, sizeof (id.program));
   rec_unescape (tok[7], id.login, sizeof (id.login));
   rec_unescape (tok[8], id.host, sizeof (id.host));
   rec_unescape (tok[9], id.ip, sizeof (id.ip));
-  view_add_ident (atoi (tok[1]), atoi (tok[2]), &id);
+  view_add_ident (rec_int (tok[1]), rec_int (tok[2]), &id);
 }
 
 /* T: owner thread id -> slot */
@@ -812,7 +856,7 @@ rd_T (char **tok, int n, REC_RD * rd)
   if (view.ntid < VIEW_MAX_TIDS)        /* beyond capacity: skipped */
     {
       view.tid[view.ntid] = hex (tok[1]);
-      view.tid_slot[view.ntid++] = atoi (tok[2]);
+      view.tid_slot[view.ntid++] = rec_slot (tok[2]);
     }
 }
 
@@ -820,7 +864,7 @@ rd_T (char **tok, int n, REC_RD * rd)
 static void
 rd_Q (char **tok, int n, REC_RD * rd)
 {
-  int cn = atoi (tok[2]), q;
+  int cn = (int) rec_num (tok[2], 0, REC_TOKENS_MAX), q;
 
   (void) rd;
 
@@ -836,7 +880,7 @@ rd_Q (char **tok, int n, REC_RD * rd)
       c->n = cn;
       for (q = 0; q < cn; q++)
 	{
-	  c->slot[q] = atoi (tok[3 + q]);
+	  c->slot[q] = rec_slot (tok[3 + q]);
 	}
     }
 }
@@ -845,7 +889,7 @@ rd_Q (char **tok, int n, REC_RD * rd)
 static void
 rd_P (char **tok, int n, REC_RD * rd)
 {
-  int cs = atoi (tok[1]), cn = atoi (tok[2]), k2;
+  int cs = rec_int (tok[1]), cn = rec_int (tok[2]), k2;
 
   (void) rd;
 
@@ -857,7 +901,7 @@ rd_P (char **tok, int n, REC_RD * rd)
   view.st.seen_n[cs] = cn;
   for (k2 = 0; k2 < cn; k2++)
     {
-      view.st.seen_slot[cs][k2] = atoi (tok[3 + k2]);
+      view.st.seen_slot[cs][k2] = rec_slot (tok[3 + k2]);
     }
 }
 
@@ -871,14 +915,14 @@ rd_J (char **tok, int n, REC_RD * rd)
   (void) rd;
 
   memset (&id, 0, sizeof (id));
-  id.cpid = atoi (tok[3]);
+  id.cpid = rec_int (tok[3]);
   rec_unescape (tok[4], id.info, sizeof (id.info));
   rec_unescape (tok[5], id.user, sizeof (id.user));
   rec_unescape (tok[6], id.program, sizeof (id.program));
   rec_unescape (tok[7], id.login, sizeof (id.login));
   rec_unescape (tok[8], id.host, sizeof (id.host));
   rec_unescape (tok[9], id.ip, sizeof (id.ip));
-  view_add_gone (atoi (tok[1]), atoi (tok[2]), &id);
+  view_add_gone (rec_int (tok[1]), rec_int (tok[2]), &id);
 }
 
 /* W: one activity sighting */
@@ -890,12 +934,12 @@ rd_W (char **tok, int n, REC_RD * rd)
   (void) n;
   (void) rd;
 
-  a.cs = atoi (tok[1]);
-  a.kind = atoi (tok[2]);
-  a.tran = atoi (tok[3]);
-  a.thr = atoi (tok[4]);
-  a.samples = atoi (tok[5]);
-  a.cpid = atoi (tok[6]);
+  a.cs = rec_int (tok[1]);
+  a.kind = rec_int (tok[2]);
+  a.tran = rec_int (tok[3]);
+  a.thr = rec_slot (tok[4]);
+  a.samples = rec_int (tok[5]);
+  a.cpid = rec_int (tok[6]);
   if (a.samples < 0 || a.samples > view.st.samples)
     {
       rec_bad ();       /* a sighting count beyond the window's samples */
@@ -920,17 +964,17 @@ rd_O (char **tok, int n, REC_RD * rd)
   (void) rd;
 
   memset (o, 0, sizeof (*o));
-  o->span_ms = atoi (tok[11]);
+  o->span_ms = rec_int (tok[11]);
 
-  o->slot = atoi (tok[1]);
-  o->cs = atoi (tok[2]);
-  o->tid = atoi (tok[3]);
-  o->samples = atoi (tok[4]);
-  o->run = atoi (tok[5]);
-  o->dsk = atoi (tok[6]);
-  o->oth = atoi (tok[7]);
-  o->ticks0 = atol (tok[8]);
-  o->ticks1 = atol (tok[9]);
+  o->slot = rec_slot (tok[1]);
+  o->cs = rec_int (tok[2]);
+  o->tid = rec_int (tok[3]);
+  o->samples = rec_int (tok[4]);
+  o->run = rec_int (tok[5]);
+  o->dsk = rec_int (tok[6]);
+  o->oth = rec_int (tok[7]);
+  o->ticks0 = rec_num (tok[8], 0, LONG_MAX);
+  o->ticks1 = rec_num (tok[9], 0, LONG_MAX);
   rec_unescape (tok[10], o->comm, sizeof (o->comm));
   /* a reading is one sample of the window in one of the three states:
    * counts past the window or that do not add up are shown nowhere (each
@@ -961,16 +1005,16 @@ rd_V (char **tok, int n, REC_RD * rd)
 
   (void) rd;
 
-  if (n != 2 + 2 * atoi (tok[1]) || atoi (tok[1]) >= VERDICT_HISTORY)
+  view.hist_n = (int) rec_num (tok[1], 0, VERDICT_HISTORY - 1);
+  if (n != 2 + 2 * view.hist_n)
     {
       rec_bad ();
     }
   view.hist_known = 1;
-  view.hist_n = atoi (tok[1]);
   for (k2 = 0; k2 < view.hist_n; k2++)
     {
-      view.hist_back[k2] = atoi (tok[2 + 2 * k2]);
-      view.hist_top[k2] = atoi (tok[3 + 2 * k2]);
+      view.hist_back[k2] = rec_int (tok[2 + 2 * k2]);
+      view.hist_top[k2] = rec_int (tok[3 + 2 * k2]);
       if (view.hist_back[k2] < 1 || view.hist_back[k2] >= VERDICT_HISTORY
 	  || view.hist_top[k2] < -1 || view.hist_top[k2] >= view.count)
 	{
@@ -1006,7 +1050,7 @@ rd_X (char **tok, int n, REC_RD * rd)
       rm = p2;
       rm_cap = rm_cap ? rm_cap * 2 : 64;
     }
-  rm[nrm++] = atoi (tok[1]);
+  rm[nrm++] = rec_int (tok[1]);
 }
 
 /* A: sightings not kept */
@@ -1016,7 +1060,7 @@ rd_A (char **tok, int n, REC_RD * rd)
   (void) n;
   (void) rd;
 
-  view.st.act_dropped = atoi (tok[1]);
+  view.st.act_dropped = (int) rec_num (tok[1], 0, INT_MAX);
 }
 
 /* B: degraded bits */
@@ -1026,7 +1070,7 @@ rd_B (char **tok, int n, REC_RD * rd)
   (void) n;
   (void) rd;
 
-  view.degraded = (unsigned) strtoul (tok[1], NULL, 10);
+  view.degraded = rec_u32 (tok[1]);
 }
 
 /* D: log device figures */
@@ -1051,15 +1095,15 @@ rd_R (char **tok, int n, REC_RD * rd)
   (void) n;
   (void) rd;
 
-  if (atoi (tok[2]) != THR_RESUME_MAX)
+  if (rec_int (tok[2]) != THR_RESUME_MAX)
     {
       rec_bad ();
     }
   view.wait_avail = 1;
-  view.wait_live = atoi (tok[1]);
+  view.wait_live = (int) rec_num (tok[1], 0, THR_MAX);
   for (k = 0; k < THR_RESUME_MAX; k++)
     {
-      view.wait_cnt[k] = atoi (tok[3 + k]);
+      view.wait_cnt[k] = (int) rec_num (tok[3 + k], 0, THR_MAX);
     }
 }
 
@@ -1072,9 +1116,9 @@ rd_S (char **tok, int n, REC_RD * rd)
 
   if (view.nslot < VIEW_MAX_SLOTS)
     {
-      view.slot[view.nslot] = atoi (tok[1]);
-      view.slot_tran[view.nslot] = atoi (tok[2]);
-      view.slot_cpid[view.nslot++] = atoi (tok[3]);
+      view.slot[view.nslot] = rec_slot (tok[1]);
+      view.slot_tran[view.nslot] = rec_int (tok[2]);
+      view.slot_cpid[view.nslot++] = rec_int (tok[3]);
     }
 }
 
@@ -1087,9 +1131,9 @@ rd_G (char **tok, int n, REC_RD * rd)
   (void) n;
   (void) rd;
 
-  g->type = atoi (tok[1]);
-  g->cnt = atoi (tok[2]);
-  g->nenter = strtoull (tok[3], NULL, 10);
+  g->type = rec_int (tok[1]);
+  g->cnt = (int) rec_num (tok[2], 0, POOL_MAX_ENTRIES);
+  g->nenter = rec_u64 (tok[3], 10);
   g->max_ms = rec_real (tok[4]);
   rec_unescape (tok[5], g->name, sizeof (g->name));
   if (view.npool < POOL_MAX_GROUPS)

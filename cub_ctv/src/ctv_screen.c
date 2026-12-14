@@ -409,9 +409,15 @@ print_verdict (FILE * out, const CS_FIG * top, const CS_FIG * second, int hz)
     }
   else if (v.os != NULL)
     {
-      snprintf (ev, sizeof (ev), M ("%s: %d reads D %.0f%% R %.0f%% cpu %.0f%%",
-				    "%s: 판독 %d회 D %.0f%% R %.0f%% cpu %.0f%%"),
-		v.os->comm[0] ? v.os->comm : "thr", v.os->samples, v.dsk_pct, v.run_pct, v.cpu_pct);
+      char cpu[32] = "-";	/* not known: see verdict_compute */
+
+      if (v.cpu_pct >= 0)
+	{
+	  snprintf (cpu, sizeof (cpu), "%.0f%%", v.cpu_pct);
+	}
+      snprintf (ev, sizeof (ev), M ("%s: %d reads D %.0f%% R %.0f%% cpu %s",
+				    "%s: 판독 %d회 D %.0f%% R %.0f%% cpu %s"),
+		v.os->comm[0] ? v.os->comm : "thr", v.os->samples, v.dsk_pct, v.run_pct, cpu);
     }
   if (view.disk_avail)
     {
@@ -531,7 +537,8 @@ client_kind (const char *program, char *buf, size_t n)
 /* sessions: every tran seen holding or waiting, longest wait first */
 typedef struct
 {
-  int tran, cpid, waits, holds;
+  int tran, cpid;
+  long long waits, holds;	/* sums of sightings: past an int at --hz 10000 */
   int first, n;			/* its sightings: act_by_tran[first ..+n) */
 } SESS;
 

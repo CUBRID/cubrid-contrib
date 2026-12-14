@@ -545,11 +545,16 @@ verdict_compute (const CS_FIG * top, const CS_FIG * second, VERDICT * v)
     {
       /* the tick delta covers first..last sighting, not the whole window */
       double seen_s = v->os->span_ms / 1000.0;
+      double hz = (double) os_clock_ticks ();
+      double dtk = (double) v->os->ticks1 - (double) v->os->ticks0;
 
       v->dsk_pct = 100.0 * v->os->dsk / v->os->samples;
       v->run_pct = 100.0 * v->os->run / v->os->samples;
-      v->cpu_pct = seen_s >= 0.05
-	? 100.0 * ((double) v->os->ticks1 - (double) v->os->ticks0) / os_clock_ticks () / seen_s : 0.0;
+      /* one thread's CPU time is at most the time seen, give or take a tick
+       * at each end; past that (an old record mixing two threads) it is not
+       * known (-1) */
+      v->cpu_pct = seen_s < 0.05 ? 0.0
+	: dtk < 0 || dtk > seen_s * hz + 2 ? -1.0 : 100.0 * dtk / hz / seen_s;
     }
   judged = v->os != NULL && !v->os_few;	/* a few readings decide nothing */
   if (v->os == NULL && !view.disk_avail)

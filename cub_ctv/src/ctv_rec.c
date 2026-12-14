@@ -247,18 +247,12 @@ view_record_frames (void)
   return rec_frames;
 }
 
-/* one frame; flushed so an interrupted live recording keeps whole frames */
-void
-view_record_frame (void)
+/* F, B and V lines: the frame head and the history */
+static void
+rec_frame_head (FILE * f)
 {
-  FILE *f = rec_out;
-  int i, k;
+  int i;
 
-  if (f == NULL)
-    {
-      return;
-    }
-  rec_frames++;
   fprintf (f, "F %ld %d %d %.17g %d %d %d %d %d %d", view.ts, view.count,
 	   view.st.samples, view.dt < REC_DT_MAX ? view.dt : REC_DT_MAX,
 	   view.tran_avail, view.cid_locked,
@@ -278,6 +272,14 @@ view_record_frame (void)
 	}
       fputc ('\n', f);
     }
+}
+
+/* C lines: one per CS row */
+static void
+rec_frame_rows (FILE * f)
+{
+  int i;
+
   for (i = 0; i < view.count; i++)
     {
       const CS_ROW *r = &view.rows[i];
@@ -294,6 +296,14 @@ view_record_frame (void)
       fprintf (f, " %.17g %d", view.prev[i].total_ms, view.st.seen_cpid[i]);
       fputc ('\n', f);
     }
+}
+
+/* I/X/K, J, T, Q, P and S lines: identities, threads, queues, sightings */
+static void
+rec_frame_threads (FILE * f)
+{
+  int i, k;
+
   rec_idents (f);
   for (i = 0; i < view.ngone; i++)
     {
@@ -331,6 +341,14 @@ view_record_frame (void)
     {
       fprintf (f, "S %d %d %d\n", view.slot[i], view.slot_tran[i], view.slot_cpid[i]);
     }
+}
+
+/* A, W and O lines: activity samples and OS threads */
+static void
+rec_frame_act (FILE * f)
+{
+  int i;
+
   if (view.st.act_dropped > 0)
     {
       fprintf (f, "A %d\n", view.st.act_dropped);
@@ -350,6 +368,14 @@ view_record_frame (void)
       rec_str (f, o->comm);
       fprintf (f, " %d\n", o->span_ms);
     }
+}
+
+/* D, R and G lines: disk, wait counts and the pool */
+static void
+rec_frame_tail (FILE * f)
+{
+  int i;
+
   if (view.disk_avail)
     {
       fprintf (f, "D %.17g %.17g", view.disk_await_ms, view.disk_util_pct);
@@ -374,6 +400,24 @@ view_record_frame (void)
       rec_str (f, g->name);
       fputc ('\n', f);
     }
+}
+
+/* one frame; flushed so an interrupted live recording keeps whole frames */
+void
+view_record_frame (void)
+{
+  FILE *f = rec_out;
+
+  if (f == NULL)
+    {
+      return;
+    }
+  rec_frames++;
+  rec_frame_head (f);
+  rec_frame_rows (f);
+  rec_frame_threads (f);
+  rec_frame_act (f);
+  rec_frame_tail (f);
   fputs ("E\n", f);
   fflush (f);
 }
@@ -394,50 +438,56 @@ static VIEW_IDENT *car = NULL;
 static int ncar = 0, car_cap = 0;
 static int *rm = NULL, nrm = 0, rm_cap = 0;
 
-/* end of a frame: a delta frame becomes carried identities + its I lines
- * - its X lines; the result is carried to the next frame */
+/* a delta frame becomes carried identities + its I lines - its X lines */
 static void
-idents_settle (int keyframe)
+idents_merge (void)
 {
   int i = 0, j = 0, nupd = view.nident;
   VIEW_IDENT *upd;
 
+  upd = malloc ((size_t) (nupd > 0 ? nupd : 1) * sizeof (VIEW_IDENT));
+  if (upd == NULL)
+    {
+      die ("out of memory", "메모리 부족", NULL);
+    }
+  if (nupd > 0)			/* none changed: view.ident may be NULL */
+    {
+      memcpy (upd, view.ident, (size_t) nupd * sizeof (VIEW_IDENT));
+    }
+  if (nrm > 0)			/* none removed: rm may be NULL */
+    {
+      qsort (rm, (size_t) nrm, sizeof (int), cmp_int);
+    }
+  view.nident = 0;
+  while (i < ncar || j < nupd)
+    {
+      const VIEW_IDENT *v;
+
+      if (j >= nupd || (i < ncar && car[i].idx < upd[j].idx))
+	{
+	  v = &car[i++];
+	  if (nrm > 0 && bsearch (&v->idx, rm, (size_t) nrm, sizeof (int), cmp_int))
+	    {
+	      continue;
+	    }
+	}
+      else
+	{
+	  i += i < ncar && car[i].idx == upd[j].idx;
+	  v = &upd[j++];
+	}
+      view_add_ident (v->idx, v->trid, &v->id);
+    }
+  free (upd);
+}
+
+/* end of a frame: the result is carried to the next frame */
+static void
+idents_settle (int keyframe)
+{
   if (!keyframe)
     {
-      upd = malloc ((size_t) (nupd > 0 ? nupd : 1) * sizeof (VIEW_IDENT));
-      if (upd == NULL)
-	{
-	  die ("out of memory", "메모리 부족", NULL);
-	}
-      if (nupd > 0)		/* none changed: view.ident may be NULL */
-	{
-	  memcpy (upd, view.ident, (size_t) nupd * sizeof (VIEW_IDENT));
-	}
-      if (nrm > 0)		/* none removed: rm may be NULL */
-	{
-	  qsort (rm, (size_t) nrm, sizeof (int), cmp_int);
-	}
-      view.nident = 0;
-      while (i < ncar || j < nupd)
-	{
-	  const VIEW_IDENT *v;
-
-	  if (j >= nupd || (i < ncar && car[i].idx < upd[j].idx))
-	    {
-	      v = &car[i++];
-	      if (nrm > 0 && bsearch (&v->idx, rm, (size_t) nrm, sizeof (int), cmp_int))
-		{
-		  continue;
-		}
-	    }
-	  else
-	    {
-	      i += i < ncar && car[i].idx == upd[j].idx;
-	      v = &upd[j++];
-	    }
-	  view_add_ident (v->idx, v->trid, &v->id);
-	}
-      free (upd);
+      idents_merge ();
     }
   if (view.nident > car_cap)
     {
@@ -602,19 +652,12 @@ rec_tokens (char *line, char **tok, int max)
   return n;
 }
 
-void
-view_replay_open (const char *path, VIEW_HDR * h)
+/* line 1: the magic, or what else the file is */
+static void
+rec_open_magic (const char *path, char *line, int size)
 {
-  char line[16384], *tok[16];
-
-  rec_path = path;
-  rec_in = fopen (path, "r");
-  if (rec_in == NULL)
-    {
-      die ("cannot open record %s", "기록 파일 %s 열기 실패", path);
-    }
   rec_line = 1;
-  if (fgets (line, sizeof (line), rec_in) == NULL)
+  if (fgets (line, size, rec_in) == NULL)
     {
       rec_bad ();
     }
@@ -637,6 +680,29 @@ view_replay_open (const char *path, VIEW_HDR * h)
       die ("%s is not a cub_ctv record (--record)",
 	   "%s 는 cub_ctv 기록 파일(--record)이 아닙니다", path);
     }
+}
+
+/* the header's limits: CS rows, and the pace of a live record */
+static int
+rec_hdr_ok (const VIEW_HDR * h)
+{
+  return !(h->lo.count < 1 || h->lo.count > MAX_CS
+	   || (h->live && !(h->interval >= INTERVAL_MIN && h->interval <= INTERVAL_MAX))
+	   || (h->live && (h->hz < 1 || h->hz > HZ_MAX)));
+}
+
+void
+view_replay_open (const char *path, VIEW_HDR * h)
+{
+  char line[16384], *tok[16];
+
+  rec_path = path;
+  rec_in = fopen (path, "r");
+  if (rec_in == NULL)
+    {
+      die ("cannot open record %s", "기록 파일 %s 열기 실패", path);
+    }
+  rec_open_magic (path, line, (int) sizeof (line));
   rec_line = 2;
   memset (h, 0, sizeof (*h));
   if (fgets (line, sizeof (line), rec_in) == NULL || strchr (line, '\n') == NULL
@@ -656,9 +722,7 @@ view_replay_open (const char *path, VIEW_HDR * h)
   rec_unescape (tok[10], h->db, sizeof (h->db));
   rec_unescape (tok[11], h->lib, sizeof (h->lib));
   rec_unescape (tok[12], h->tran_refused, sizeof (h->tran_refused));
-  if (h->lo.count < 1 || h->lo.count > MAX_CS
-      || (h->live && !(h->interval >= INTERVAL_MIN && h->interval <= INTERVAL_MAX))
-      || (h->live && (h->hz < 1 || h->hz > HZ_MAX)))
+  if (!rec_hdr_ok (h))
     {
       rec_bad ();
     }
@@ -1253,6 +1317,50 @@ view_replay_seekable (void)
   return rec_in != NULL && ftell (rec_in) >= 0 && fseek (rec_in, 0, SEEK_CUR) == 0;
 }
 
+/* the next line for the index: its token count, -1 at the end of the
+ * record (an interrupted last line too); *lno counts it */
+static int
+rec_index_line (char *line, int size, char **tok, long *lno)
+{
+  if (fgets (line, size, rec_in) == NULL)
+    {
+      return -1;
+    }
+  (*lno)++;
+  if (strchr (line, '\n') == NULL && feof (rec_in))
+    {
+      return -1;
+    }
+  if (strchr (line, '\n') == NULL)
+    {
+      rec_line = *lno;
+      rec_bad ();		/* as the reader: longer than a record line */
+    }
+  /* the same tokens and line table the frame reader uses */
+  return rec_tokens (line, tok, REC_TOKENS_MAX);
+}
+
+/* one complete frame into the index */
+static void
+rec_index_add (int *cap, long f_off, long f_lno, int f_kf)
+{
+  if (rec_nframes == *cap)
+    {
+      *cap = *cap ? *cap * 2 : 256;
+      rec_off = realloc (rec_off, (size_t) *cap * sizeof (long));
+      rec_lno = realloc (rec_lno, (size_t) *cap * sizeof (long));
+      rec_kf = realloc (rec_kf, (size_t) *cap);
+      if (rec_off == NULL || rec_lno == NULL || rec_kf == NULL)
+	{
+	  die ("out of memory", "메모리 부족", NULL);
+	}
+    }
+  rec_off[rec_nframes] = f_off;
+  rec_lno[rec_nframes] = f_lno;
+  rec_kf[rec_nframes] = (unsigned char) f_kf;
+  rec_nframes++;
+}
+
 /* index every complete frame (F .. E) for random access; returns the count
  * and leaves the stream and its line number where they were */
 int
@@ -1267,22 +1375,11 @@ view_replay_index (void)
   for (;;)
     {
       at = ftell (rec_in);
-      if (fgets (line, sizeof (line), rec_in) == NULL)
+      nt = rec_index_line (line, (int) sizeof (line), tok, &lno);
+      if (nt < 0)
 	{
 	  break;
 	}
-      lno++;
-      if (strchr (line, '\n') == NULL && feof (rec_in))
-	{
-	  break;
-	}
-      if (strchr (line, '\n') == NULL)
-	{
-	  rec_line = lno;
-	  rec_bad ();		/* as the reader: longer than a record line */
-	}
-      /* the same tokens and line table the frame reader uses */
-      nt = rec_tokens (line, tok, REC_TOKENS_MAX);
       spec = nt > 0 ? rec_line_of (tok, nt) : NULL;
       if (spec != NULL && spec->mark == REC_FRAME_START)
 	{
@@ -1302,21 +1399,7 @@ view_replay_index (void)
 	}
       else if (spec != NULL && spec->mark == REC_FRAME_END && f_off >= 0)
 	{
-	  if (rec_nframes == cap)
-	    {
-	      cap = cap ? cap * 2 : 256;
-	      rec_off = realloc (rec_off, (size_t) cap * sizeof (long));
-	      rec_lno = realloc (rec_lno, (size_t) cap * sizeof (long));
-	      rec_kf = realloc (rec_kf, (size_t) cap);
-	      if (rec_off == NULL || rec_lno == NULL || rec_kf == NULL)
-		{
-		  die ("out of memory", "메모리 부족", NULL);
-		}
-	    }
-	  rec_off[rec_nframes] = f_off;
-	  rec_lno[rec_nframes] = f_lno;
-	  rec_kf[rec_nframes] = (unsigned char) f_kf;
-	  rec_nframes++;
+	  rec_index_add (&cap, f_off, f_lno, f_kf);
 	  f_off = -1;
 	}
     }

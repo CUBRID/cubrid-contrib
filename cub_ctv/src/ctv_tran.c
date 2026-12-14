@@ -171,54 +171,27 @@ rep_cache_reset (void)
   pf_n = 0;			/* gathered ranges are of one window too */
 }
 
-/* old ABI: the object is a char* into the heap, _Rep{len,cap,ref} before */
+/* a representation decoded earlier this window: 1 and out, *rc filled */
 static int
-read_cow_string (const SPAN * sp, uint64_t addr, char *out, size_t outn)
+rep_cache_find (uint64_t p, char *out, size_t outn, int *rc)
 {
-  uint64_t p;
-  unsigned char rep[20];
-  int64_t len, cap;
-  int32_t ref;
-  size_t ln;
-  int i, rc = -1;
+  int i;
 
-  if (tr_read_ptr (sp, addr, &p) != 0 || p < COW_REP_LEN)
-    {
-      return -1;
-    }
   for (i = 0; i < rep_cache_n; i++)
     {
       if (rep_cache[i].p == p)
 	{
 	  snprintf (out, outn, "%s", rep_cache[i].s);
-	  return rep_cache[i].rc;
+	  *rc = rep_cache[i].rc;
+	  return 1;
 	}
     }
-  out[0] = '\0';
-  if (pf_read (p - COW_REP_LEN, rep, sizeof (rep)) == 0)
-    {
-      len = rd_i64 (rep, 0);
-      cap = rd_i64 (rep, 8);
-      memcpy (&ref, rep + 16, 4);
-      if (len >= 0 && len <= STR_LEN_MAX && cap >= len && cap <= STR_CAP_MAX
-	  && ref >= -1 && ref < STR_REF_MAX)
-	{
-	  ln = (size_t) len < outn - 1 ? (size_t) len : outn - 1;
-	  if (ln == 0 || pf_read (p, out, ln) == 0)
-	    {
-	      if ((size_t) len > ln)
-		{
-		  ln = utf8_cut (out, ln);	/* cut at a character boundary */
-		}
-	      out[ln] = '\0';
-	      rc = 0;
-	    }
-	}
-    }
-  if (rc != 0)
-    {
-      out[0] = '\0';		/* a failed body read may leave no NUL */
-    }
+  return 0;
+}
+
+static void
+rep_cache_put (uint64_t p, int rc, const char *out, size_t outn)
+{
   if (rep_cache_n < REP_CACHE_MAX && outn >= IDENT_LEN)
     {
       rep_cache[rep_cache_n].p = p;
@@ -226,6 +199,64 @@ read_cow_string (const SPAN * sp, uint64_t addr, char *out, size_t outn)
       snprintf (rep_cache[rep_cache_n].s, IDENT_LEN, "%s", out);
       rep_cache_n++;
     }
+}
+
+/* the _Rep head before p and the body at p; 0 on success */
+static int
+cow_decode (uint64_t p, char *out, size_t outn)
+{
+  unsigned char rep[20];
+  int64_t len, cap;
+  int32_t ref;
+  size_t ln;
+
+  if (pf_read (p - COW_REP_LEN, rep, sizeof (rep)) != 0)
+    {
+      return -1;
+    }
+  len = rd_i64 (rep, 0);
+  cap = rd_i64 (rep, 8);
+  memcpy (&ref, rep + 16, 4);
+  if (!(len >= 0 && len <= STR_LEN_MAX && cap >= len && cap <= STR_CAP_MAX
+	&& ref >= -1 && ref < STR_REF_MAX))
+    {
+      return -1;
+    }
+  ln = (size_t) len < outn - 1 ? (size_t) len : outn - 1;
+  if (!(ln == 0 || pf_read (p, out, ln) == 0))
+    {
+      return -1;
+    }
+  if ((size_t) len > ln)
+    {
+      ln = utf8_cut (out, ln);	/* cut at a character boundary */
+    }
+  out[ln] = '\0';
+  return 0;
+}
+
+/* old ABI: the object is a char* into the heap, _Rep{len,cap,ref} before */
+static int
+read_cow_string (const SPAN * sp, uint64_t addr, char *out, size_t outn)
+{
+  uint64_t p;
+  int rc;
+
+  if (tr_read_ptr (sp, addr, &p) != 0 || p < COW_REP_LEN)
+    {
+      return -1;
+    }
+  if (rep_cache_find (p, out, outn, &rc))
+    {
+      return rc;
+    }
+  out[0] = '\0';
+  rc = cow_decode (p, out, outn);
+  if (rc != 0)
+    {
+      out[0] = '\0';		/* a failed body read may leave no NUL */
+    }
+  rep_cache_put (p, rc, out, outn);
   return rc;
 }
 
@@ -532,11 +563,22 @@ tran_probe_retry (void)
   return 1;
 }
 
+/* grown in place: the slot past the count n of array p names itself */
+static int
+tran_grown_in_place (uint64_t p, int n)
+{
+  uint64_t t;
+  int32_t ti;
+
+  return !(p == 0 || n >= TRAN_SLOTS_MAX
+	   || mem_read_ptr (p + 8ULL * (uint64_t) n, &t) != 0 || !VALID_PTR (t)
+	   || mem_read (t + (uint64_t) tran_geom.off_ti, &ti, 4) != 0 || ti != n);
+}
+
 int
 tran_table_recheck (void)
 {
-  uint64_t p, t;
-  int32_t ti;
+  uint64_t p;
   int n = tran_geom.ntran;
 
   if (tran_geom.at == 0)
@@ -547,15 +589,9 @@ tran_table_recheck (void)
     {
       return 0;			/* not readable now: as it was */
     }
-  if (p == tran_geom.all_tdes)
+  if (p == tran_geom.all_tdes && !tran_grown_in_place (p, n))
     {
-      /* grown in place: the slot past the count names itself */
-      if (p == 0 || n >= TRAN_SLOTS_MAX
-	  || mem_read_ptr (p + 8ULL * (uint64_t) n, &t) != 0 || !VALID_PTR (t)
-	  || mem_read (t + (uint64_t) tran_geom.off_ti, &ti, 4) != 0 || ti != n)
-	{
-	  return 0;
-	}
+      return 0;
     }
   ptrs_n = 0;			/* the image is of the old array */
   prefetch_n = 0;
@@ -756,10 +792,93 @@ trids_gather (int32_t * trid, unsigned char *ok)
 			   (uint64_t) tran_geom.off_ti + 4, 4, NULL, trid, ok);
 }
 
-/* lock the CLIENTIDS geometry from a descriptor with a client attached.
- * budget <= 0: scan all; else at most that many from a rotating cursor */
 static double last_try = 0;	/* last CLIENTIDS lock attempt */
 
+/* per descriptor: the trid last tried and when (lazy retry), and this
+ * window's trids; tried from a rotating cursor */
+static int32_t *lk_tried = NULL, *lk_trid = NULL;
+static time_t *lk_tried_at = NULL;
+static int lk_tcursor = 0, lk_tcap = 0;
+
+/* first use, or the table grew (tran_table_recheck) */
+static void
+lock_tried_setup (int ntran)
+{
+  if (lk_tcap < ntran)
+    {
+      free (lk_tried);
+      free (lk_tried_at);
+      free (lk_trid);
+      lk_tried = calloc ((size_t) ntran, sizeof (int32_t));
+      lk_tried_at = calloc ((size_t) ntran, sizeof (time_t));
+      lk_trid = malloc ((size_t) ntran * sizeof (int32_t));
+      lk_tcap = lk_tried != NULL && lk_tried_at != NULL && lk_trid != NULL ? ntran : 0;
+      lk_tcursor = 0;
+    }
+#ifdef CTV_VERIFY
+  {
+    static int logged = -1;
+
+    if (logged != ntran)
+      {
+	logged = ntran;
+	fprintf (stderr, "VERIFY lock %.3f ntran=%d tcap=%d ptrs_n=%d\n", mono_s (), ntran, lk_tcap, ptrs_n);
+      }
+  }
+#endif
+}
+
+/* descriptor i not worth a try: no transaction, or the same one failed
+ * less than LAZY_RETRY_S ago */
+static int
+lock_skip (int i)
+{
+  return lk_trid[i] <= 0
+    || (lk_trid[i] == lk_tried[i] && (time_t) last_try - lk_tried_at[i] < LAZY_RETRY_S);
+}
+
+/* only descriptors holding a transaction can carry a client (trid of
+ * every descriptor in one gather); the lazy retry tries those that
+ * started one since its last look, and a failed one again after
+ * LAZY_RETRY_S (its strings may still have been filling) */
+static int
+lock_by_trid (int ntran, int budget)
+{
+  int step, tries = 0, lazy = budget < ntran;
+
+  lock_tried_setup (ntran);
+  if (lk_tried == NULL || lk_tried_at == NULL || lk_trid == NULL
+      || trids_gather (lk_trid, NULL) != 0)
+    {
+      return -1;
+    }
+  /* from a rotating cursor, so descriptors that keep failing at low
+   * indices do not take every try */
+  for (step = 0; step < ntran - 1 && (!lazy || tries < LAZY_LOCK_TRIES); step++)
+    {
+      int i = 1 + (lk_tcursor + step) % (ntran - 1);
+
+      if (lock_skip (i))
+	{
+	  continue;
+	}
+      lk_tried[i] = lk_trid[i];
+      lk_tried_at[i] = (time_t) last_try;
+      tries++;
+      if (lock_on_descriptor (i, ntran, tdes_ptrs[i]) == 0)
+	{
+	  return 0;
+	}
+    }
+  if (ntran > 1)
+    {
+      lk_tcursor = (lk_tcursor + step) % (ntran - 1);
+    }
+  return -1;
+}
+
+/* lock the CLIENTIDS geometry from a descriptor with a client attached.
+ * budget <= 0: scan all; else at most that many from a rotating cursor */
 int
 tran_lock_clientids (int ntran, int budget)
 {
@@ -783,67 +902,7 @@ tran_lock_clientids (int ntran, int budget)
   (void) tdes_ptrs_load ();
   if (tran_geom.has_trid && ptrs_n == ntran)
     {
-      /* only descriptors holding a transaction can carry a client (trid of
-       * every descriptor in one gather); the lazy retry tries those that
-       * started one since its last look, and a failed one again after
-       * LAZY_RETRY_S (its strings may still have been filling) */
-      static int32_t *tried = NULL, *trid = NULL;
-      static time_t *tried_at = NULL;
-      static int tcursor = 0, tcap = 0;
-      int tries = 0, lazy = budget < ntran;
-
-      if (tcap < ntran)
-	{
-	  /* first use, or the table grew (tran_table_recheck) */
-	  free (tried);
-	  free (tried_at);
-	  free (trid);
-	  tried = calloc ((size_t) ntran, sizeof (int32_t));
-	  tried_at = calloc ((size_t) ntran, sizeof (time_t));
-	  trid = malloc ((size_t) ntran * sizeof (int32_t));
-	  tcap = tried != NULL && tried_at != NULL && trid != NULL ? ntran : 0;
-	  tcursor = 0;
-	}
-#ifdef CTV_VERIFY
-      {
-	static int logged = -1;
-
-	if (logged != ntran)
-	  {
-	    logged = ntran;
-	    fprintf (stderr, "VERIFY lock %.3f ntran=%d tcap=%d ptrs_n=%d\n", mono_s (), ntran, tcap, ptrs_n);
-	  }
-      }
-#endif
-      if (tried == NULL || tried_at == NULL || trid == NULL
-	  || trids_gather (trid, NULL) != 0)
-	{
-	  return -1;
-	}
-      /* from a rotating cursor, so descriptors that keep failing at low
-       * indices do not take every try */
-      for (step = 0; step < ntran - 1 && (!lazy || tries < LAZY_LOCK_TRIES); step++)
-	{
-	  int i = 1 + (tcursor + step) % (ntran - 1);
-
-	  if (trid[i] <= 0
-	      || (trid[i] == tried[i] && (time_t) last_try - tried_at[i] < LAZY_RETRY_S))
-	    {
-	      continue;
-	    }
-	  tried[i] = trid[i];
-	  tried_at[i] = (time_t) last_try;
-	  tries++;
-	  if (lock_on_descriptor (i, ntran, tdes_ptrs[i]) == 0)
-	    {
-	      return 0;
-	    }
-	}
-      if (ntran > 1)
-	{
-	  tcursor = (tcursor + step) % (ntran - 1);
-	}
-      return -1;
+      return lock_by_trid (ntran, budget);
     }
   for (step = 0; step < budget; step++)
     {
@@ -1001,16 +1060,10 @@ ident_cache_setup (void)
   return ident_cache == NULL ? -1 : 0;
 }
 
-/* the string ranges this window's decodes will read, in one gather: every
- * string of a slot whose cache will not serve it, and the
- * heap-held user of the others (user_moved).  Nothing is decided here: a
- * decode reads the same bytes, gathered or not */
-static void
-pf_gather (int n)
+/* room for n slots' ranges; -1 when out of memory */
+static int
+pf_alloc (int n, size_t m)
 {
-  int t, k, stride = tran_geom.cid_stride;
-  size_t m = (size_t) n * CLIENTIDS_NSTR;
-
   if (n > pf_cap)
     {
       free (pf_addr);
@@ -1023,68 +1076,92 @@ pf_gather (int n)
       if (pf_addr == NULL || pf_buf == NULL || pf_ok == NULL)
 	{
 	  pf_cap = 0;
-	  return;
+	  return -1;
 	}
+    }
+  return 0;
+}
+
+/* slot t's cache will not serve it: every string is decoded again */
+static int
+pf_all (const IDENT_CACHE * c, int t, const unsigned char *img)
+{
+  unsigned char key[4 + CLIENTIDS_BYTES (SSO_STRIDE)];
+  int32_t trid_v = tran_geom.has_trid ? span_trid[t] : 0;
+
+  memcpy (key, &trid_v, 4);
+  memcpy (key + 4, img, (size_t) span_len);
+  return c->tdes != tdes_ptrs[t] || c->key == NULL || c->age >= IDENT_CACHE_TTL
+    || (tran_geom.has_trid && !span_trid_ok[t])
+    || memcmp (c->key, key, 4 + (size_t) span_len) != 0;
+}
+
+/* the range of string k of slot t, if it lies in the heap */
+static void
+pf_range (int t, int k, int stride, const unsigned char *img)
+{
+  const unsigned char *o = img + (size_t) k * (size_t) stride;
+  uint64_t p = rd_u64 (o, 0);
+  size_t i = (size_t) t * CLIENTIDS_NSTR + (size_t) k;
+
+  if (!VALID_PTR (p))
+    {
+      return;
+    }
+  if (stride == COW_STRIDE)
+    {
+      pf_addr[i] = p >= COW_REP_LEN ? p - COW_REP_LEN : 0;
+    }
+  else if (p != tdes_ptrs[t] + (uint64_t) span_lo + (uint64_t) k * (uint64_t) stride
+	   + SSO_LOCAL_OFF)
+    {
+      pf_addr[i] = p;		/* past the local buffer: in the heap */
+    }
+}
+
+/* the string ranges this window's decodes will read, in one gather: every
+ * string of a slot whose cache will not serve it, and the
+ * heap-held user of the others (user_moved).  Nothing is decided here: a
+ * decode reads the same bytes, gathered or not */
+static void
+pf_gather (int n)
+{
+  int t, k, stride = tran_geom.cid_stride;
+  size_t m = (size_t) n * CLIENTIDS_NSTR;
+
+  if (pf_alloc (n, m) != 0)
+    {
+      return;
     }
   memset (pf_addr, 0, m * 8);
   for (t = 0; t < n; t++)
     {
       const unsigned char *img = span_img + (size_t) t * (size_t) span_len;
       const IDENT_CACHE *c = &ident_cache[t];
-      unsigned char key[4 + CLIENTIDS_BYTES (SSO_STRIDE)];
-      int32_t trid_v = tran_geom.has_trid ? span_trid[t] : 0;
       int all;
 
       if (span_free[t] || !span_ok[t] || !VALID_PTR (tdes_ptrs[t]))
 	{
 	  continue;
 	}
-      memcpy (key, &trid_v, 4);
-      memcpy (key + 4, img, (size_t) span_len);
-      all = c->tdes != tdes_ptrs[t] || c->key == NULL || c->age >= IDENT_CACHE_TTL
-	|| (tran_geom.has_trid && !span_trid_ok[t])
-	|| memcmp (c->key, key, 4 + (size_t) span_len) != 0;
+      all = pf_all (c, t, img);
       for (k = 0; k < CLIENTIDS_NSTR; k++)
 	{
-	  const unsigned char *o = img + (size_t) k * (size_t) stride;
-	  uint64_t p = rd_u64 (o, 0);
-	  size_t i = (size_t) t * CLIENTIDS_NSTR + (size_t) k;
-
-	  if ((!all && (k != 1 || c->rc != 0)) || !VALID_PTR (p))
+	  if (!all && (k != 1 || c->rc != 0))
 	    {
 	      continue;
 	    }
-	  if (stride == COW_STRIDE)
-	    {
-	      pf_addr[i] = p >= COW_REP_LEN ? p - COW_REP_LEN : 0;
-	    }
-	  else if (p != tdes_ptrs[t] + (uint64_t) span_lo + (uint64_t) k * (uint64_t) stride
-		   + SSO_LOCAL_OFF)
-	    {
-	      pf_addr[i] = p;	/* past the local buffer: in the heap */
-	    }
+	  pf_range (t, k, stride, img);
 	}
     }
   (void) mem_gather_ok (pf_addr, m, PF_LEN, pf_buf, pf_ok);
   pf_n = n;
 }
 
-/* one window: the descriptor pointer array in one read, the trid array in
- * one gather, then the CLIENTIDS runs of the slots in use in one gather.
- * Slots not covered fall back to per-slot reads. */
-void
-tran_identity_prefetch (void)
+/* the window's span buffers for n slots; -1 when one is missing */
+static int
+span_alloc (int n)
 {
-  int t, n;
-
-  prefetch_n = 0;
-  rep_cache_reset ();
-  if (tran_geom.all_tdes == 0 || tran_geom.cid_stride == 0
-      || ident_cache_setup () != 0)
-    {
-      return;
-    }
-  n = tran_geom.ntran;
   if (span_img == NULL)
     {
       span_img = malloc ((size_t) n * (size_t) span_len);
@@ -1105,23 +1182,52 @@ tran_identity_prefetch (void)
     {
       span_trid_ok = malloc ((size_t) n);
     }
-  if (span_img == NULL || span_ok == NULL || span_free == NULL
-      || span_trid == NULL || span_trid_ok == NULL || tdes_ptrs_load () != 0)
+  return (span_img == NULL || span_ok == NULL || span_free == NULL
+	  || span_trid == NULL || span_trid_ok == NULL) ? -1 : 0;
+}
+
+/* the trid of every slot in one gather; released slots are marked free */
+static int
+span_trids_load (int n)
+{
+  int t;
+
+  if (ptrs_n != n || trids_gather (span_trid, span_trid_ok) != 0)
+    {
+      return -1;
+    }
+  for (t = 0; t < n; t++)
+    {
+      span_free[t] = span_trid_ok[t] && span_trid[t] == -1;
+    }
+  return 0;
+}
+
+/* one window: the descriptor pointer array in one read, the trid array in
+ * one gather, then the CLIENTIDS runs of the slots in use in one gather.
+ * Slots not covered fall back to per-slot reads. */
+void
+tran_identity_prefetch (void)
+{
+  int n;
+
+  prefetch_n = 0;
+  rep_cache_reset ();
+  if (tran_geom.all_tdes == 0 || tran_geom.cid_stride == 0
+      || ident_cache_setup () != 0)
+    {
+      return;
+    }
+  n = tran_geom.ntran;
+  if (span_alloc (n) != 0 || tdes_ptrs_load () != 0)
     {
       return;
     }
   memset (span_free, 0, (size_t) n);
   memset (span_trid_ok, 0, (size_t) n);
-  if (tran_geom.has_trid)
+  if (tran_geom.has_trid && span_trids_load (n) != 0)
     {
-      if (ptrs_n != n || trids_gather (span_trid, span_trid_ok) != 0)
-	{
-	  return;
-	}
-      for (t = 0; t < n; t++)
-	{
-	  span_free[t] = span_trid_ok[t] && span_trid[t] == -1;
-	}
+      return;
     }
   if (mem_gather_field (tdes_ptrs, (size_t) n, (uint64_t) span_lo, (size_t) span_len,
 			span_free, span_img, span_ok) == 0)
@@ -1160,6 +1266,54 @@ tran_client_pid (int tran_index)
   return pid;
 }
 
+/* the CLIENTIDS bytes of a slot: the gathered span, else read into buf;
+ * -1 when released this window or not readable */
+static int
+ident_span (int tran_index, unsigned char *buf, unsigned char **img, uint64_t * tdes)
+{
+  if (tran_index < prefetch_n && span_free[tran_index])
+    {
+      return -1;		/* released this window, as identity_read */
+    }
+  /* a span the gather could not read falls back to its own reads */
+  if (tran_index < prefetch_n && VALID_PTR (tdes_ptrs[tran_index])
+      && span_ok[tran_index])
+    {
+      *tdes = tdes_ptrs[tran_index];
+      *img = span_img + (size_t) tran_index * (size_t) span_len;
+    }
+  else if (tdes_at (tran_index, tdes) != 0
+	   || mem_read (*tdes + span_lo, buf, (size_t) span_len) != 0)
+    {
+      return -1;
+    }
+  return 0;
+}
+
+/* a slot's trid: the gathered one, else its own read */
+static int
+ident_trid (int tran_index, uint64_t tdes, int32_t * trid_v)
+{
+  if (tran_index < prefetch_n && span_trid_ok[tran_index])
+    {
+      *trid_v = span_trid[tran_index];
+    }
+  else if (mem_read (tdes + (uint64_t) tran_geom.off_ti + 4, trid_v, 4) != 0)
+    {
+      return -1;
+    }
+  return 0;
+}
+
+/* the cache entry still holds: same descriptor, key, young, user unmoved */
+static int
+ident_cache_hit (const IDENT_CACHE * c, uint64_t tdes, const unsigned char *key,
+		 size_t keyn, const unsigned char *img)
+{
+  return c->tdes == tdes && c->key != NULL && c->age < IDENT_CACHE_TTL
+    && memcmp (c->key, key, keyn) == 0 && !user_moved (c, img, tdes);
+}
+
 int
 tran_identity_cached (int tran_index, TRAN_IDENT * id, int32_t * trid)
 {
@@ -1176,32 +1330,13 @@ tran_identity_cached (int tran_index, TRAN_IDENT * id, int32_t * trid)
     {
       return -1;
     }
-  if (tran_index < prefetch_n && span_free[tran_index])
-    {
-      return -1;		/* released this window, as identity_read */
-    }
-  /* a span the gather could not read falls back to its own reads */
-  if (tran_index < prefetch_n && VALID_PTR (tdes_ptrs[tran_index])
-      && span_ok[tran_index])
-    {
-      tdes = tdes_ptrs[tran_index];
-      img = span_img + (size_t) tran_index * (size_t) span_len;
-    }
-  else if (tdes_at (tran_index, &tdes) != 0
-	   || mem_read (tdes + span_lo, buf, (size_t) span_len) != 0)
+  if (ident_span (tran_index, buf, &img, &tdes) != 0)
     {
       return -1;
     }
-  if (tran_geom.has_trid)
+  if (tran_geom.has_trid && ident_trid (tran_index, tdes, &trid_v) != 0)
     {
-      if (tran_index < prefetch_n && span_trid_ok[tran_index])
-	{
-	  trid_v = span_trid[tran_index];
-	}
-      else if (mem_read (tdes + (uint64_t) tran_geom.off_ti + 4, &trid_v, 4) != 0)
-	{
-	  return -1;
-	}
+      return -1;
     }
   c = &ident_cache[tran_index];
   /* the key: trid and the CLIENTIDS bytes */
@@ -1209,8 +1344,7 @@ tran_identity_cached (int tran_index, TRAN_IDENT * id, int32_t * trid)
   memcpy (key + 4, img, (size_t) span_len);
   keyn = 4 + (size_t) span_len;
   pf_slot = img != buf ? tran_index : -1;	/* its span is the gathered one */
-  if (c->tdes == tdes && c->key != NULL && c->age < IDENT_CACHE_TTL
-      && memcmp (c->key, key, keyn) == 0 && !user_moved (c, img, tdes))
+  if (ident_cache_hit (c, tdes, key, keyn, img))
     {
       c->age++;
     }
@@ -1243,6 +1377,41 @@ tran_identity_cached (int tran_index, TRAN_IDENT * id, int32_t * trid)
   return c->rc;
 }
 
+/* one descriptor slot of the detail dump */
+static void
+tran_dump_slot (FILE * f, int t)
+{
+  uint64_t tdes;
+  int32_t ti = -2, trid = 0;
+  TRAN_IDENT id;
+  int have_id;
+  const char *state;
+
+  memset (&id, 0, sizeof (id));
+  if (tdes_at (t, &tdes) != 0)
+    {
+      fprintf (f, "%s{\"idx\":%d,\"state\":\"unreadable\"}\n",
+	       t ? "," : "", t);
+      return;
+    }
+  (void) mem_read (tdes + tran_geom.off_ti, &ti, 4);
+  (void) mem_read (tdes + tran_geom.off_ti + 4, &trid, 4);
+  have_id = tran_geom.cid_stride != 0
+    && read_clientids_at (NULL, tdes, tran_geom.cid_off, tran_geom.cid_stride,
+			  &id, 1) == 0;
+  state = t == 0 ? "system"
+    : tran_geom.has_trid && trid == -1 ? "released"
+    : have_id && ident_has_content (&id) ? "client" : "empty";
+  fprintf (f, "%s{\"idx\":%d,\"tdes\":\"0x%llx\",\"tran_index\":%d,"
+	   "\"trid\":%d,\"state\":\"%s\"", t ? "," : "", t,
+	   (unsigned long long) tdes, ti, trid, state);
+  if (have_id)
+    {
+      json_ident (f, &id, 1);
+    }
+  fprintf (f, "}\n");
+}
+
 /* every descriptor slot as JSON (detail dump): raw tran_index/trid and the
  * client strings, including released and empty slots */
 void
@@ -1264,35 +1433,7 @@ tran_dump (FILE * f)
 	   tran_geom.has_trid);
   for (t = 0; tran_geom.all_tdes != 0 && t < tran_geom.ntran; t++)
     {
-      uint64_t tdes;
-      int32_t ti = -2, trid = 0;
-      TRAN_IDENT id;
-      int have_id;
-      const char *state;
-
-      memset (&id, 0, sizeof (id));
-      if (tdes_at (t, &tdes) != 0)
-	{
-	  fprintf (f, "%s{\"idx\":%d,\"state\":\"unreadable\"}\n",
-		   t ? "," : "", t);
-	  continue;
-	}
-      (void) mem_read (tdes + tran_geom.off_ti, &ti, 4);
-      (void) mem_read (tdes + tran_geom.off_ti + 4, &trid, 4);
-      have_id = tran_geom.cid_stride != 0
-	&& read_clientids_at (NULL, tdes, tran_geom.cid_off, tran_geom.cid_stride,
-			      &id, 1) == 0;
-      state = t == 0 ? "system"
-	: tran_geom.has_trid && trid == -1 ? "released"
-	: have_id && ident_has_content (&id) ? "client" : "empty";
-      fprintf (f, "%s{\"idx\":%d,\"tdes\":\"0x%llx\",\"tran_index\":%d,"
-	       "\"trid\":%d,\"state\":\"%s\"", t ? "," : "", t,
-	       (unsigned long long) tdes, ti, trid, state);
-      if (have_id)
-	{
-	  json_ident (f, &id, 1);
-	}
-      fprintf (f, "}\n");
+      tran_dump_slot (f, t);
     }
   fprintf (f, "]}");
 }

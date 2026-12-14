@@ -238,19 +238,12 @@ cmp_held (const void *a, const void *b)
   return *(const int *) a - *(const int *) b;
 }
 
+/* every CS without a holder; first[] and bs[] of holders_build cleared */
 static void
-holders_build (void)
+holders_clear (int *first, int *bs)
 {
-  static long built = -1;
-  static int idx[ACT_MAX];
-  int first[MAX_CS], bs[MAX_CS];
-  int k, i, m = 0;
+  int i;
 
-  if (built == view.seq)
-    {
-      return;
-    }
-  built = view.seq;
   for (i = 0; i < MAX_CS; i++)
     {
       hold_tran[i] = -2;
@@ -262,6 +255,15 @@ holders_build (void)
       first[i] = ACT_MAX;
       bs[i] = 0;
     }
+}
+
+/* the held sightings into idx (their count returned), their sums and the
+ * engine thread that held most (first seen wins a tie) */
+static int
+holders_collect (int *idx, int *bs)
+{
+  int k, m = 0;
+
   for (k = 0; k < view.st.nact; k++)
     {
       const ACT *a = &view.st.act[k];
@@ -272,7 +274,6 @@ holders_build (void)
 	}
       idx[m++] = k;
       hold_all[a->cs] += a->samples;
-      /* the engine thread that held most (first seen wins a tie) */
       if (a->tran == 0 && a->thr >= 0 && a->samples > bs[a->cs])
 	{
 	  bs[a->cs] = a->samples;
@@ -280,28 +281,60 @@ holders_build (void)
 	  hold_thr0_samples[a->cs] = a->samples;
 	}
     }
+  return m;
+}
+
+/* the sorted run of idx from i with one (cs, tran, client pid): its end,
+ * its samples summed and its thread seen most */
+static int
+holders_group (const int *idx, int i, int m, long long *sum, int *thr)
+{
+  const ACT *a = &view.st.act[idx[i]];
+  int j = i, most = 0;
+
+  *sum = 0;
+  *thr = -1;
+  for (; j < m && view.st.act[idx[j]].cs == a->cs
+       && view.st.act[idx[j]].tran == a->tran
+       && view.st.act[idx[j]].cpid == a->cpid; j++)
+    {
+      const ACT *g = &view.st.act[idx[j]];
+
+      *sum += g->samples;
+      if (g->thr >= 0 && g->samples > most)
+	{
+	  most = g->samples;
+	  *thr = g->thr;
+	}
+    }
+  return j;
+}
+
+static void
+holders_build (void)
+{
+  static long built = -1;
+  static int idx[ACT_MAX];
+  int first[MAX_CS], bs[MAX_CS];
+  int i, j, m;
+
+  if (built == view.seq)
+    {
+      return;
+    }
+  built = view.seq;
+  holders_clear (first, bs);
+  m = holders_collect (idx, bs);
   /* samples summed per (cs, tran, client pid); the most wins, a tie goes
    * to the one seen first in the window */
   qsort (idx, (size_t) m, sizeof (int), cmp_held);
-  for (i = 0; i < m;)
+  for (i = 0; i < m; i = j)
     {
       const ACT *a = &view.st.act[idx[i]];
-      long long sum = 0;
-      int j = i, thr = -1, most = 0;
+      long long sum;
+      int thr;
 
-      for (; j < m && view.st.act[idx[j]].cs == a->cs
-	   && view.st.act[idx[j]].tran == a->tran
-	   && view.st.act[idx[j]].cpid == a->cpid; j++)
-	{
-	  const ACT *g = &view.st.act[idx[j]];
-
-	  sum += g->samples;
-	  if (g->thr >= 0 && g->samples > most)
-	    {
-	      most = g->samples;
-	      thr = g->thr;
-	    }
-	}
+      j = holders_group (idx, i, m, &sum, &thr);
       if (sum > hold_samples[a->cs]
 	  || (sum == hold_samples[a->cs] && idx[i] < first[a->cs]))
 	{
@@ -311,7 +344,6 @@ holders_build (void)
 	  hold_thr[a->cs] = thr;
 	  first[a->cs] = idx[i];
 	}
-      i = j;
     }
 }
 
@@ -484,22 +516,12 @@ history_count (long seq, int top_ix, int *span)
   return same;
 }
 
-/* the verdict on the top CS of the frame: every figure and judgement the
- * screen shows, computed from the frame alone */
-void
-verdict_compute (const CS_FIG * top, const CS_FIG * second, VERDICT * v)
+/* the holder of the top CS and its shares */
+static void
+verdict_holder (const CS_FIG * top, VERDICT * v)
 {
-  const CS_ROW *c = &view.rows[top->ix];
-  int k, hs, thr_samples, hthr, judged;
-  double waited = 0.0;
+  int hs, thr_samples;
 
-  memset (v, 0, sizeof (*v));
-  v->top = *top;
-  v->has_second = second != NULL && second->severity >= 2;
-  if (v->has_second)
-    {
-      v->second = *second;
-    }
   v->same = history_count (view.seq, top->ix, &v->span);
   v->holder = holder_of (top->ix, &hs, &v->holder_cpid);
   v->held_pct = view.st.samples > 0 ? 100.0 * hs / view.st.samples : 0.0;
@@ -511,6 +533,15 @@ verdict_compute (const CS_FIG * top, const CS_FIG * second, VERDICT * v)
   v->one_thr = v->holder == 0 && holder_thread_of (top->ix, &thr_samples) >= 0;
   v->thr_pct = v->one_thr && view.st.samples > 0
     ? 100.0 * thr_samples / view.st.samples : v->held_pct;
+}
+
+/* the sessions waiting for the top CS */
+static void
+verdict_waiters (const CS_FIG * top, VERDICT * v)
+{
+  double waited = 0.0;
+  int k;
+
   for (k = 0; k < view.st.nact; k++)
     {
       const ACT *a = &view.st.act[k];
@@ -535,10 +566,15 @@ verdict_compute (const CS_FIG * top, const CS_FIG * second, VERDICT * v)
     {
       v->waited_pct = 100.0 * waited / v->nwaiters / view.st.samples;
     }
-  /* disk or CPU: the scheduler states of the holder named above, taken
-   * while it held this CS (never another thread's, nor another CS's), and
-   * the log device */
-  hthr = holder_slot_of (top->ix);
+}
+
+/* disk or CPU: the scheduler states of the holder named above, taken
+ * while it held this CS (never another thread's, nor another CS's) */
+static void
+verdict_os (const CS_FIG * top, VERDICT * v)
+{
+  int hthr = holder_slot_of (top->ix);
+
   v->os = !v->readers_most && hthr >= 0 ? view_os_at (hthr, top->ix) : NULL;
   v->os_few = v->os != NULL && v->os->samples < OS_MIN_READS;
   if (v->os != NULL && v->os->samples > 0)
@@ -556,7 +592,14 @@ verdict_compute (const CS_FIG * top, const CS_FIG * second, VERDICT * v)
       v->cpu_pct = seen_s < 0.05 ? 0.0
 	: dtk < 0 || dtk > seen_s * hz + 2 ? -1.0 : 100.0 * dtk / hz / seen_s;
     }
-  judged = v->os != NULL && !v->os_few;	/* a few readings decide nothing */
+}
+
+/* the bound of the top CS: its holder's states, and the log device */
+static void
+verdict_bound (const CS_ROW * c, VERDICT * v)
+{
+  int judged = v->os != NULL && !v->os_few;	/* a few readings decide nothing */
+
   if (v->os == NULL && !view.disk_avail)
     {
       v->bound = VB_NONE;
@@ -577,4 +620,22 @@ verdict_compute (const CS_FIG * top, const CS_FIG * second, VERDICT * v)
     {
       v->bound = judged ? VB_SHORT : VB_UNKNOWN;
     }
+}
+
+/* the verdict on the top CS of the frame: every figure and judgement the
+ * screen shows, computed from the frame alone */
+void
+verdict_compute (const CS_FIG * top, const CS_FIG * second, VERDICT * v)
+{
+  memset (v, 0, sizeof (*v));
+  v->top = *top;
+  v->has_second = second != NULL && second->severity >= 2;
+  if (v->has_second)
+    {
+      v->second = *second;
+    }
+  verdict_holder (top, v);
+  verdict_waiters (top, v);
+  verdict_os (top, v);
+  verdict_bound (&view.rows[top->ix], v);
 }

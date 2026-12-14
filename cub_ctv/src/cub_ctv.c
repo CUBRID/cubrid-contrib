@@ -260,6 +260,159 @@ same_file (const char *a, const char *b)
   return strcmp (ca, cb) == 0;
 }
 
+/* an option without a value: 1 when arg is one (help set for -h) */
+static int
+opt_flag (const char *arg, OPTS * o, int *help)
+{
+  const struct
+  {
+    const char *name;
+    int *dst;			/* NULL: accepted, no effect */
+    int val;
+  } flags[] = {
+    {"-h", help, 1}, {"--help", help, 1},
+    {"-i", &o->live, 1}, {"--interactive", &o->live, 1},
+    {"--live", &o->live, 1},	/* former name */
+    {"-l", &o->list, 1}, {"--list", &o->list, 1},
+    {"--trans", &o->trans, 1}, {"--json", &o->json, 1},
+    {"--detail", &layout_detail, 1},	/* the filter: --detail=NAME, or the 2nd bare word */
+    {"--pool", NULL, 0},	/* former option: the pool is always shown */
+    {"--plain", &o->plain, 1},
+    {"--wide", &layout_mode, LAYOUT_WIDE}, {"--narrow", &layout_mode, LAYOUT_NARROW},
+    {"--ko", &use_ko, ko_ok}, {"--en", &use_ko, 0},
+  };
+  size_t k;
+
+  for (k = 0; k < sizeof (flags) / sizeof (flags[0]); k++)
+    {
+      if (strcmp (arg, flags[k].name) == 0)
+	{
+	  if (flags[k].dst != NULL)
+	    {
+	      *flags[k].dst = flags[k].val;
+	    }
+	  return 1;
+	}
+    }
+  return 0;
+}
+
+/* --detail=NAME */
+static int
+opt_detail (const char *arg, OPTS * o)
+{
+  if (strncmp (arg, "--detail=", 9) == 0 && arg[9] != '\0')
+    {
+      layout_detail = 1;
+      o->detail_filter = arg + 9;
+      return 1;
+    }
+  return 0;
+}
+
+/* an option with a value */
+static int
+opt_valued (int argc, char **argv, int *i, OPTS * o)
+{
+  return opt_str (argc, argv, i, "--dump", &o->dump)
+    || opt_str (argc, argv, i, "--replay", &o->replay)
+    || opt_str (argc, argv, i, "--record", &o->record)
+    || opt_num (argc, argv, i, "--replay-speed", &o->replay_speed)
+    || opt_num (argc, argv, i, "--interval", &o->interval)
+    || opt_int (argc, argv, i, "--hz", &o->hz)
+    || opt_int (argc, argv, i, "--pid", &o->pid);
+}
+
+/* bare words by position: the target, then the --detail filter; --replay
+ * has no target and --pid names it, so there the first word is the filter */
+static void
+args_words (OPTS * o, const char **word, int nword)
+{
+  int w = 0;
+
+  if (o->replay == NULL && o->pid == 0 && w < nword)
+    {
+      o->target = word[w++];
+    }
+  if (w < nword && layout_detail && o->detail_filter == NULL)
+    {
+      o->detail_filter = word[w++];
+    }
+  if (w < nword)
+    {
+      die (o->replay != NULL ? "--replay takes no target: %s"
+	   : "unexpected extra argument: %s (target already given)",
+	   o->replay != NULL ? "--replay 에는 대상을 주지 않습니다: %s"
+	   : "잉여 인자: %s (대상은 이미 지정됨)", word[w]);
+    }
+}
+
+/* no arguments (or only --ko/--en) or -h: the help.  Options without a
+ * target are a mistake (a forgotten or empty operand), not a request */
+static void
+args_help (int argc, char **argv, const OPTS * o, int help)
+{
+  if (o->target == NULL && o->pid == 0 && !o->list && o->replay == NULL && !help)
+    {
+      int k, only_lang = 1;
+
+      for (k = 1; k < argc; k++)
+	{
+	  only_lang &= strcmp (argv[k], "--ko") == 0 || strcmp (argv[k], "--en") == 0;
+	}
+      if (!only_lang)
+	{
+	  die ("no target: give a db name or a pid (-l lists them, -h for help)",
+	       "대상 없음: DB 이름 또는 pid 를 주십시오 (-l 목록, -h 도움말)", NULL);
+	}
+      help = 1;
+    }
+  if (help)
+    {
+      print_usage ();
+      exit (0);
+    }
+}
+
+/* the ranges of the numbers */
+static void
+args_check_values (const OPTS * o)
+{
+  if (o->replay == NULL	/* a replay takes both from the record */
+      && (o->hz < 1 || o->hz > HZ_MAX || !(o->interval >= INTERVAL_MIN)
+	  || !(o->interval <= INTERVAL_MAX) || o->interval * o->hz < 1.0))
+    {
+      die ("bad --hz/--interval", "--hz/--interval 값 오류", NULL);
+    }
+  if (!(o->replay_speed >= 0.0) || !isfinite (o->replay_speed))
+    {
+      die ("bad --replay-speed (0 = no pacing, or a positive factor)",
+	   "--replay-speed 값 오류 (0 = 대기 없음, 또는 양수 배율)", NULL);
+    }
+}
+
+/* options that do not go together */
+static void
+args_check_combos (const OPTS * o)
+{
+  if (o->live && o->dump != NULL)
+    {
+      die ("--dump writes one snapshot; it cannot be combined with -i/--interactive",
+	   "--dump는 스냅샷 1회를 기록합니다; -i/--interactive 와 함께 쓸 수 없습니다", NULL);
+    }
+  if (o->dump != NULL && o->record != NULL && same_file (o->dump, o->record))
+    {
+      die ("--dump and --record name the same file: %s",
+	   "--dump 와 --record 가 같은 파일입니다: %s", o->dump);
+    }
+  if (o->replay != NULL
+      && (o->live || o->dump != NULL || o->record != NULL || o->pid != 0))
+    {
+      die ("--replay cannot be combined with -i/--interactive, --dump, --record or --pid",
+	   "--replay는 -i/--interactive/--dump/--record/--pid와 함께 쓸 수 없습니다", NULL);
+    }
+}
+
 static void
 parse_args (int argc, char **argv, OPTS * o)
 {
@@ -272,70 +425,10 @@ parse_args (int argc, char **argv, OPTS * o)
   o->replay_speed = 1.0;
   for (i = 1; i < argc; i++)
     {
-      if (strcmp (argv[i], "-h") == 0 || strcmp (argv[i], "--help") == 0)
-	{
-	  help = 1;
-	}
-      else if (strcmp (argv[i], "-i") == 0
-	       || strcmp (argv[i], "--interactive") == 0
-	       || strcmp (argv[i], "--live") == 0)	/* former name */
-	{
-	  o->live = 1;
-	}
-      else if (strcmp (argv[i], "-l") == 0 || strcmp (argv[i], "--list") == 0)
-	{
-	  o->list = 1;
-	}
-      else if (strcmp (argv[i], "--trans") == 0)
-	{
-	  o->trans = 1;
-	}
-      else if (strcmp (argv[i], "--json") == 0)
-	{
-	  o->json = 1;
-	}
-      else if (strcmp (argv[i], "--detail") == 0)
-	{
-	  layout_detail = 1;	/* the filter: --detail=NAME, or the 2nd bare word */
-	}
-      else if (strncmp (argv[i], "--detail=", 9) == 0 && argv[i][9] != '\0')
-	{
-	  layout_detail = 1;
-	  o->detail_filter = argv[i] + 9;
-	}
-      else if (strcmp (argv[i], "--pool") == 0)
-	{
-	  ;			/* former option: the pool is always shown */
-	}
-      else if (strcmp (argv[i], "--plain") == 0)
-	{
-	  o->plain = 1;
-	}
-      else if (strcmp (argv[i], "--wide") == 0)
-	{
-	  layout_mode = LAYOUT_WIDE;
-	}
-      else if (strcmp (argv[i], "--narrow") == 0)
-	{
-	  layout_mode = LAYOUT_NARROW;
-	}
-      else if (opt_str (argc, argv, &i, "--dump", &o->dump)
-	       || opt_str (argc, argv, &i, "--replay", &o->replay)
-	       || opt_str (argc, argv, &i, "--record", &o->record)
-	       || opt_num (argc, argv, &i, "--replay-speed", &o->replay_speed)
-	       || opt_num (argc, argv, &i, "--interval", &o->interval)
-	       || opt_int (argc, argv, &i, "--hz", &o->hz)
-	       || opt_int (argc, argv, &i, "--pid", &o->pid))
+      if (opt_flag (argv[i], o, &help) || opt_detail (argv[i], o)
+	  || opt_valued (argc, argv, &i, o))
 	{
 	  ;
-	}
-      else if (strcmp (argv[i], "--ko") == 0)
-	{
-	  use_ko = ko_ok;
-	}
-      else if (strcmp (argv[i], "--en") == 0)
-	{
-	  use_ko = 0;
 	}
       else if (argv[i][0] != '-' && nword < 2)
 	{
@@ -360,91 +453,20 @@ parse_args (int argc, char **argv, OPTS * o)
     {
       die ("--pid needs a positive pid", "--pid 에는 양수 pid 가 필요합니다", NULL);
     }
-  /* bare words by position: the target, then the --detail filter;
-   * --replay has no target and --pid names it, so there the first word is
-   * the filter */
-  {
-    int w = 0;
-
-    if (o->replay == NULL && o->pid == 0 && w < nword)
-      {
-	o->target = word[w++];
-      }
-    if (w < nword && layout_detail && o->detail_filter == NULL)
-      {
-	o->detail_filter = word[w++];
-      }
-    if (w < nword)
-      {
-	die (o->replay != NULL ? "--replay takes no target: %s"
-	     : "unexpected extra argument: %s (target already given)",
-	     o->replay != NULL ? "--replay 에는 대상을 주지 않습니다: %s"
-	     : "잉여 인자: %s (대상은 이미 지정됨)", word[w]);
-      }
-  }
-  /* no arguments (or only --ko/--en) or -h: the help.  Options without a
-   * target are a mistake (a forgotten or empty operand), not a request */
-  if (o->target == NULL && o->pid == 0 && !o->list && o->replay == NULL && !help)
-    {
-      int k, only_lang = 1;
-
-      for (k = 1; k < argc; k++)
-	{
-	  only_lang &= strcmp (argv[k], "--ko") == 0 || strcmp (argv[k], "--en") == 0;
-	}
-      if (!only_lang)
-	{
-	  die ("no target: give a db name or a pid (-l lists them, -h for help)",
-	       "대상 없음: DB 이름 또는 pid 를 주십시오 (-l 목록, -h 도움말)", NULL);
-	}
-      help = 1;
-    }
-  if (help)
-    {
-      print_usage ();
-      exit (0);
-    }
-  if (o->replay == NULL	/* a replay takes both from the record */
-      && (o->hz < 1 || o->hz > HZ_MAX || !(o->interval >= INTERVAL_MIN)
-	  || !(o->interval <= INTERVAL_MAX) || o->interval * o->hz < 1.0))
-    {
-      die ("bad --hz/--interval", "--hz/--interval 값 오류", NULL);
-    }
-  if (!(o->replay_speed >= 0.0) || !isfinite (o->replay_speed))
-    {
-      die ("bad --replay-speed (0 = no pacing, or a positive factor)",
-	   "--replay-speed 값 오류 (0 = 대기 없음, 또는 양수 배율)", NULL);
-    }
-  if (o->live && o->dump != NULL)
-    {
-      die ("--dump writes one snapshot; it cannot be combined with -i/--interactive",
-	   "--dump는 스냅샷 1회를 기록합니다; -i/--interactive 와 함께 쓸 수 없습니다", NULL);
-    }
-  if (o->dump != NULL && o->record != NULL && same_file (o->dump, o->record))
-    {
-      die ("--dump and --record name the same file: %s",
-	   "--dump 와 --record 가 같은 파일입니다: %s", o->dump);
-    }
-  if (o->replay != NULL
-      && (o->live || o->dump != NULL || o->record != NULL || o->pid != 0))
-    {
-      die ("--replay cannot be combined with -i/--interactive, --dump, --record or --pid",
-	   "--replay는 -i/--interactive/--dump/--record/--pid와 함께 쓸 수 없습니다", NULL);
-    }
+  args_words (o, word, nword);
+  args_help (argc, argv, o, help);
+  args_check_values (o);
+  args_check_combos (o);
 }
 
-/* the server named by --pid (by pid only), or by the target: a db name
- * first (one server, or refused with the --pid of each when several serve
- * it), and a whole number that names no db as a pid */
-static int
-resolve_target (const OPTS * o, const SERVER * sv, int n, int *pid,
-		const char **db)
+/* the servers of db o->target this user may choose: the first one, their
+ * count in *ndb; *nall = all of that name, *nread = the readable ones */
+static const SERVER *
+target_by_db (const OPTS * o, const SERVER * sv, int n, int *nall,
+	      int *nread, int *ndb)
 {
-  static SERVER one;		/* a pid past the listed servers (a busy host) */
-  long want = o->pid > 0 ? o->pid : pid_of_target (o->target);
-  const SERVER *by_db = NULL, *other = NULL;
-  int ndb = 0, nall = 0, nread = 0, i;
-  char safe[256];
+  const SERVER *by_db = NULL;
+  int i;
 
   /* a server of that name this user cannot read (another OS user's) is no
    * choice, unless none of them can be read (the attach then says why) */
@@ -452,23 +474,29 @@ resolve_target (const OPTS * o, const SERVER * sv, int n, int *pid,
     {
       if (strcmp (sv[i].db, o->target) == 0)
 	{
-	  nall++;
-	  nread += sv[i].readable;
+	  (*nall)++;
+	  *nread += sv[i].readable;
 	}
     }
   for (i = 0; i < n && o->pid == 0; i++)
     {
-      if (strcmp (sv[i].db, o->target) == 0 && (sv[i].readable || nread == 0))
+      if (strcmp (sv[i].db, o->target) == 0 && (sv[i].readable || *nread == 0))
 	{
 	  by_db = by_db == NULL ? &sv[i] : by_db;
-	  ndb++;
+	  (*ndb)++;
 	}
     }
-  if (nall > 0)
-    {
-      snprintf (safe, sizeof (safe), "%s", o->target);
-      text_sanitize (safe);
-    }
+  return by_db;
+}
+
+/* the unreadable servers of the name are said; several readable ones end
+ * the run with the --pid of each */
+static void
+target_db_report (const OPTS * o, const SERVER * sv, int n, int nall,
+		  int nread, int ndb, const char *safe)
+{
+  int i;
+
   if (nread > 0 && nall > nread)
     {
       warnf ("db '%s': %d more cub_server not readable by this user (another user's): not considered",
@@ -489,25 +517,37 @@ resolve_target (const OPTS * o, const SERVER * sv, int n, int *pid,
 	}
       exit (1);
     }
-  if (ndb == 1)
+}
+
+/* a numeric db name that is also another server's pid: the name wins */
+static void
+target_name_wins (const SERVER * by_db, const SERVER * sv, int n, long want,
+		  const char *safe)
+{
+  const SERVER *other = NULL;
+  int i;
+
+  for (i = 0; i < n && want > 0; i++)
     {
-      /* a numeric db name that is also another server's pid: the name wins */
-      for (i = 0; i < n && want > 0; i++)
-	{
-	  other = sv[i].pid == want && &sv[i] != by_db ? &sv[i] : other;
-	}
-      if (other != NULL)
-	{
-	  warnf ("'%s' is a db name and the pid of another cub_server: using db %s"
-		 " (pid %d); for pid %d use --pid %d",
-		 "'%s' 는 DB 이름이자 다른 cub_server 의 pid: DB %s (pid %d) 를"
-		 " 봅니다; pid %d 는 --pid %d", safe, safe, by_db->pid,
-		 other->pid, other->pid);
-	}
-      *pid = by_db->pid;
-      *db = by_db->db;
-      return 0;
+      other = sv[i].pid == want && &sv[i] != by_db ? &sv[i] : other;
     }
+  if (other != NULL)
+    {
+      warnf ("'%s' is a db name and the pid of another cub_server: using db %s"
+	     " (pid %d); for pid %d use --pid %d",
+	     "'%s' 는 DB 이름이자 다른 cub_server 의 pid: DB %s (pid %d) 를"
+	     " 봅니다; pid %d 는 --pid %d", safe, safe, by_db->pid,
+	     other->pid, other->pid);
+    }
+}
+
+/* the server of pid want: listed, or read past the listed ones */
+static int
+target_by_pid (long want, const SERVER * sv, int n, int *pid, const char **db)
+{
+  static SERVER one;		/* a pid past the listed servers (a busy host) */
+  int i;
+
   for (i = 0; i < n && want > 0; i++)
     {
       if (sv[i].pid == want)
@@ -524,6 +564,35 @@ resolve_target (const OPTS * o, const SERVER * sv, int n, int *pid,
       return 0;
     }
   return -1;
+}
+
+/* the server named by --pid (by pid only), or by the target: a db name
+ * first (one server, or refused with the --pid of each when several serve
+ * it), and a whole number that names no db as a pid */
+static int
+resolve_target (const OPTS * o, const SERVER * sv, int n, int *pid,
+		const char **db)
+{
+  long want = o->pid > 0 ? o->pid : pid_of_target (o->target);
+  const SERVER *by_db;
+  int ndb = 0, nall = 0, nread = 0;
+  char safe[256];
+
+  by_db = target_by_db (o, sv, n, &nall, &nread, &ndb);
+  if (nall > 0)
+    {
+      snprintf (safe, sizeof (safe), "%s", o->target);
+      text_sanitize (safe);
+    }
+  target_db_report (o, sv, n, nall, nread, ndb, safe);
+  if (ndb == 1)
+    {
+      target_name_wins (by_db, sv, n, want, safe);
+      *pid = by_db->pid;
+      *db = by_db->db;
+      return 0;
+    }
+  return target_by_pid (want, sv, n, pid, db);
 }
 
 /* mapped library path, load bias and the symbols we need */
@@ -721,16 +790,171 @@ replay_main (const OPTS * o)
   return render_snapshot (o, &h.lo, h.pid, h.db);
 }
 
+/* the attached target: pid, db, library and its symbols */
+typedef struct
+{
+  int pid;
+  const char *db;
+  uint64_t bias, sym_cs, sym_pool, sym_loggl, sym_thr;
+  char lib[4096];
+} TARGET;
+
+/* -l, or no target: the servers listed */
+static int
+list_print (void)
+{
+  int i;
+
+  if (nserv == 0)
+    {
+      die ("no cub_server process found",
+	   "cub_server 프로세스를 찾지 못했습니다", NULL);
+    }
+  printf (M ("candidate cub_server processes:\n",
+	     "cub_server 후보 프로세스:\n"));
+  for (i = 0; i < nserv; i++)
+    {
+      printf ("  %8d  %s\n", servers[i].pid, servers[i].db);
+    }
+  return 0;
+}
+
+/* no server for the target: said why, the run ends */
+static void
+target_unresolved (const OPTS * o)
+{
+  if (o->pid > 0)
+    {
+      char num[24];
+
+      snprintf (num, sizeof (num), "%d", o->pid);
+      die ("pid %s is not a cub_server process",
+	   "pid %s 는 cub_server 프로세스가 아닙니다", num);
+    }
+  if (o->detail_filter != NULL
+      && server_match (o->detail_filter, servers, nserv) >= 0)
+    {
+      /* the words read as target then filter; say so, do not swap */
+      warn ("bare words are the target then the --detail filter: "
+	    "use --detail=NAME, or put the target first",
+	    "단어는 대상, 그다음 --detail 필터 순입니다: "
+	    "--detail=NAME 을 쓰거나 대상을 먼저 주십시오");
+    }
+  die ("no cub_server process found (%s)",
+       "cub_server 프로세스를 찾지 못했습니다 (%s)", o->target);
+}
+
+/* the target found, its library located, its memory opened and its CS
+ * layout validated */
+static void
+target_attach (const OPTS * o, TARGET * t, CS_LAYOUT * lo)
+{
+  char slib[4096];
+  const char *why;
+
+  t->pid = -1;
+  t->db = "?";
+  t->bias = t->sym_cs = t->sym_pool = t->sym_loggl = t->sym_thr = 0;
+  if (resolve_target (o, servers, nserv, &t->pid, &t->db) != 0)
+    {
+      target_unresolved (o);
+    }
+  locate_lib (t->pid, t->lib, sizeof (t->lib), &t->bias, &t->sym_cs,
+	      &t->sym_pool, &t->sym_loggl, &t->sym_thr);
+  if (mem_open (t->pid) != 0)
+    {
+      die ("cannot open /proc/<pid>/mem: %s",
+	   "/proc/<pid>/mem 열기 실패: %s", strerror (errno));
+    }
+
+  if (!o->json)
+    {
+      snprintf (slib, sizeof (slib), "%s", t->lib);
+      text_sanitize (slib);
+      printf (M ("target: pid=%d db=%s lib=%s\n",
+		 "대상: pid=%d db=%s lib=%s\n"), t->pid, t->db, slib);
+    }
+  why = cs_layout_probe (t->bias + t->sym_cs, lo);
+  if (why != NULL)
+    {
+      die ("cannot validate SYNC_CRITICAL_SECTION layout (%s) - refusing to guess",
+	   "SYNC_CRITICAL_SECTION 레이아웃 검증 실패 (%s) - 추측하지 않고 중단",
+	   why);
+    }
+}
+
+/* thread entries (not for the transaction table alone), then the layout
+ * line */
+static void
+threads_init (const OPTS * o, const TARGET * t, const CS_LAYOUT * lo)
+{
+  thr_skipped = TRANS_TABLE_ONLY (o->trans, o->record) && o->dump == NULL;
+  if (!thr_skipped)
+    {
+      thr_keep_image = o->dump != NULL;
+      thr_probe (t->sym_thr != 0 ? t->bias + t->sym_thr : 0, t->pid);
+    }
+  if (!o->json)
+    {
+      print_layout_line (lo, thr_skipped ? -1 : thr_geom.count);
+    }
+}
+
+/* the record header of this run */
+static void
+hdr_fill (VIEW_HDR * h, const OPTS * o, const TARGET * t, const CS_LAYOUT * lo)
+{
+  memset (h, 0, sizeof (*h));
+  h->pid = t->pid;
+  h->live = o->live;
+  h->hz = o->hz;
+  h->interval = o->interval;
+  h->thr_count = thr_geom.count;
+  h->degraded = degraded;
+  h->lo = *lo;
+  snprintf (h->db, sizeof (h->db), "%s", t->db);
+  snprintf (h->lib, sizeof (h->lib), "%s", t->lib);
+  snprintf (h->tran_refused, sizeof (h->tran_refused), "%s",
+	    tran_refused != NULL ? tran_refused : "");
+}
+
+/* one sampled snapshot: captured, dumped or recorded, shown */
+static int
+snapshot_main (const OPTS * o, const TARGET * t, const CS_LAYOUT * lo,
+	       VIEW_HDR * h)
+{
+  CS_ROW rows[MAX_CS];
+
+  if (cs_read_rows (t->bias + t->sym_cs, lo, rows) != 0)
+    {
+      die_target_gone ();
+    }
+  view_capture (lo, rows, NULL, 0.0);
+  if (o->dump != NULL)
+    {
+      /* its pool walk also fills the frame's groups */
+      detail_dump_write (o->dump, h, t->bias, t->sym_cs, t->sym_pool,
+			 t->sym_loggl, t->sym_thr);
+    }
+  else if (t->sym_pool != 0
+	   && (o->record != NULL || (!o->trans && !o->json && !layout_detail)))
+    {
+      view_capture_pool (t->bias + t->sym_pool);	/* only where shown or recorded */
+    }
+  view_record_frame ();
+  if (o->record != NULL && view_record_close () != 0)
+    {
+      die ("cannot write record %s", "기록 파일 %s 쓰기 실패", o->record);
+    }
+  return render_snapshot (o, lo, t->pid, t->db);
+}
+
 int
 main (int argc, char **argv)
 {
   OPTS o;
-  int i, pid = -1;
-  const char *db = "?";
-  uint64_t bias = 0, sym_cs = 0, sym_pool = 0, sym_loggl = 0, sym_thr = 0;
-  char lib[4096], slib[4096];
+  TARGET t;
   CS_LAYOUT lo;
-  CS_ROW rows[MAX_CS];
   VIEW_HDR h;
 
   lang_init (argc, argv);	/* before any argument error is reported */
@@ -753,92 +977,14 @@ main (int argc, char **argv)
     }
   if (o.list || (o.target == NULL && o.pid == 0))
     {
-      if (nserv == 0)
-	{
-	  die ("no cub_server process found",
-	       "cub_server 프로세스를 찾지 못했습니다", NULL);
-	}
-      printf (M ("candidate cub_server processes:\n",
-		 "cub_server 후보 프로세스:\n"));
-      for (i = 0; i < nserv; i++)
-	{
-	  printf ("  %8d  %s\n", servers[i].pid, servers[i].db);
-	}
-      return 0;
+      return list_print ();
     }
-  if (resolve_target (&o, servers, nserv, &pid, &db) != 0)
-    {
-      if (o.pid > 0)
-	{
-	  char num[24];
-
-	  snprintf (num, sizeof (num), "%d", o.pid);
-	  die ("pid %s is not a cub_server process",
-	       "pid %s 는 cub_server 프로세스가 아닙니다", num);
-	}
-      if (o.detail_filter != NULL
-	  && server_match (o.detail_filter, servers, nserv) >= 0)
-	{
-	  /* the words read as target then filter; say so, do not swap */
-	  warn ("bare words are the target then the --detail filter: "
-		"use --detail=NAME, or put the target first",
-		"단어는 대상, 그다음 --detail 필터 순입니다: "
-		"--detail=NAME 을 쓰거나 대상을 먼저 주십시오");
-	}
-      die ("no cub_server process found (%s)",
-	   "cub_server 프로세스를 찾지 못했습니다 (%s)", o.target);
-    }
-  locate_lib (pid, lib, sizeof (lib), &bias, &sym_cs, &sym_pool, &sym_loggl,
-	      &sym_thr);
-  if (mem_open (pid) != 0)
-    {
-      die ("cannot open /proc/<pid>/mem: %s",
-	   "/proc/<pid>/mem 열기 실패: %s", strerror (errno));
-    }
-
-  if (!o.json)
-    {
-      snprintf (slib, sizeof (slib), "%s", lib);
-      text_sanitize (slib);
-      printf (M ("target: pid=%d db=%s lib=%s\n",
-		 "대상: pid=%d db=%s lib=%s\n"), pid, db, slib);
-    }
-  {
-    const char *why = cs_layout_probe (bias + sym_cs, &lo);
-
-    if (why != NULL)
-      {
-	die ("cannot validate SYNC_CRITICAL_SECTION layout (%s) - refusing to guess",
-	     "SYNC_CRITICAL_SECTION 레이아웃 검증 실패 (%s) - 추측하지 않고 중단",
-	     why);
-      }
-  }
-  tran_subsystem_init (bias, sym_loggl);
-  target_pid = pid;
+  target_attach (&o, &t, &lo);
+  tran_subsystem_init (t.bias, t.sym_loggl);
+  target_pid = t.pid;
   /* the transaction table alone needs no thread entries */
-  thr_skipped = TRANS_TABLE_ONLY (o.trans, o.record) && o.dump == NULL;
-  if (!thr_skipped)
-    {
-      thr_keep_image = o.dump != NULL;
-      thr_probe (sym_thr != 0 ? bias + sym_thr : 0, pid);
-    }
-  if (!o.json)
-    {
-      print_layout_line (&lo, thr_skipped ? -1 : thr_geom.count);
-    }
-
-  memset (&h, 0, sizeof (h));
-  h.pid = pid;
-  h.live = o.live;
-  h.hz = o.hz;
-  h.interval = o.interval;
-  h.thr_count = thr_geom.count;
-  h.degraded = degraded;
-  h.lo = lo;
-  snprintf (h.db, sizeof (h.db), "%s", db);
-  snprintf (h.lib, sizeof (h.lib), "%s", lib);
-  snprintf (h.tran_refused, sizeof (h.tran_refused), "%s",
-	    tran_refused != NULL ? tran_refused : "");
+  threads_init (&o, &t, &lo);
+  hdr_fill (&h, &o, &t, &lo);
   if (o.record != NULL && view_record_open (o.record, &h, 0) != 0)
     {
       die ("cannot create record %s", "기록 파일 %s 생성 실패", o.record);
@@ -846,33 +992,12 @@ main (int argc, char **argv)
 
   if (o.live)
     {
-      return live_mode (bias + sym_cs, &h, o.json, o.trans, o.record, thr_skipped);
+      return live_mode (t.bias + t.sym_cs, &h, o.json, o.trans, o.record, thr_skipped);
     }
   if (thr_skipped)
     {
       view_capture_trans (0.0);	/* the table alone, as in live mode */
-      return render_snapshot (&o, &lo, pid, db);
+      return render_snapshot (&o, &lo, t.pid, t.db);
     }
-  if (cs_read_rows (bias + sym_cs, &lo, rows) != 0)
-    {
-      die_target_gone ();
-    }
-  view_capture (&lo, rows, NULL, 0.0);
-  if (o.dump != NULL)
-    {
-      /* its pool walk also fills the frame's groups */
-      detail_dump_write (o.dump, &h, bias, sym_cs, sym_pool, sym_loggl,
-			 sym_thr);
-    }
-  else if (sym_pool != 0
-	   && (o.record != NULL || (!o.trans && !o.json && !layout_detail)))
-    {
-      view_capture_pool (bias + sym_pool);	/* only where shown or recorded */
-    }
-  view_record_frame ();
-  if (o.record != NULL && view_record_close () != 0)
-    {
-      die ("cannot write record %s", "기록 파일 %s 쓰기 실패", o.record);
-    }
-  return render_snapshot (&o, &lo, pid, db);
+  return snapshot_main (&o, &t, &lo, &h);
 }

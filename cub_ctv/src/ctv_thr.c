@@ -464,25 +464,17 @@ hop_read (int k, unsigned char *buf, int lo, int len)
     && rd_i32 (buf, (size_t) (thr_geom.off_index - lo)) == k + 1 ? 0 : -1;
 }
 
-/* next_wait_thrd of hop k (buf), 0 when none or not yet knowable.  While
- * I-19 is unsettled, a candidate counts when it alone links to another
- * entry that is waiting as a CS writer; fixed after THR_NEXT_VOTES such
- * hops with no other candidate ever linking */
-static uint64_t
-hop_next (int k, const unsigned char *buf, int lo, int len)
+/* the next_wait_thrd candidates of hop k (buf) whose target entry, in one
+ * gather, confirms its slot and waits as a writer: their count, the last
+ * one in *hit and its link in *pick */
+static int
+hop_cand_hits (int k, const unsigned char *buf, int lo, int len, uint64_t * pick,
+	       int *hit)
 {
-  uint64_t v, pick = 0, addrs[THR_NEXT_CANDS];
-  int c, nhit = 0, hit = -1, others = 0, tj[THR_NEXT_CANDS];
+  uint64_t addrs[THR_NEXT_CANDS];
+  int c, nhit = 0, tj[THR_NEXT_CANDS];
   unsigned char tok[THR_NEXT_CANDS];
 
-  if (!thr_geom.has_next)
-    {
-      return 0;
-    }
-  if (thr_geom.off_next >= 0)
-    {
-      return rd_u64 (buf, (size_t) (thr_geom.off_next - lo));
-    }
   /* the entry each candidate points at, all in one gather */
   for (c = 0; c < next_ncand; c++)
     {
@@ -501,29 +493,28 @@ hop_next (int k, const unsigned char *buf, int lo, int len)
 	{
 	  continue;
 	}
-      v = rd_u64 (buf, (size_t) (next_cand[c] - lo));
-      pick = v;
-      hit = c;
+      *pick = rd_u64 (buf, (size_t) (next_cand[c] - lo));
+      *hit = c;
       nhit++;
     }
-  if (nhit != 1)
-    {
-      return 0;
-    }
-  {
-    /* one vote per distinct link: the same queue walked again (sighting,
-     * waiter cache, capture) adds nothing */
-    uint64_t link = ((uint64_t) (unsigned) k << 32) | (unsigned) slot_of_ptr (pick);
-    int u;
+  return nhit;
+}
 
-    for (u = 0; u < next_votes[hit] && next_voted[hit][u] != link; u++)
-      ;
-    if (u < next_votes[hit] || next_votes[hit] >= THR_NEXT_VOTES)
-      {
-	return pick;		/* seen link, or enough votes already */
-      }
-    next_voted[hit][next_votes[hit]] = link;
-  }
+/* candidate hit alone linked hop k to pick: one vote per distinct link
+ * (the same queue walked again adds nothing); fixed after THR_NEXT_VOTES */
+static void
+hop_vote (int k, int hit, uint64_t pick)
+{
+  uint64_t link = ((uint64_t) (unsigned) k << 32) | (unsigned) slot_of_ptr (pick);
+  int u, c, others = 0;
+
+  for (u = 0; u < next_votes[hit] && next_voted[hit][u] != link; u++)
+    ;
+  if (u < next_votes[hit] || next_votes[hit] >= THR_NEXT_VOTES)
+    {
+      return;			/* seen link, or enough votes already */
+    }
+  next_voted[hit][next_votes[hit]] = link;
   next_votes[hit]++;
   for (c = 0; c < next_ncand; c++)
     {
@@ -534,6 +525,31 @@ hop_next (int k, const unsigned char *buf, int lo, int len)
       field_lock (&f_next, next_cand[hit], 0);
       thr_publish ();
     }
+}
+
+/* next_wait_thrd of hop k (buf), 0 when none or not yet knowable.  While
+ * I-19 is unsettled, a candidate counts when it alone links to another
+ * entry that is waiting as a CS writer; fixed after THR_NEXT_VOTES such
+ * hops with no other candidate ever linking */
+static uint64_t
+hop_next (int k, const unsigned char *buf, int lo, int len)
+{
+  uint64_t pick = 0;
+  int hit = -1;
+
+  if (!thr_geom.has_next)
+    {
+      return 0;
+    }
+  if (thr_geom.off_next >= 0)
+    {
+      return rd_u64 (buf, (size_t) (thr_geom.off_next - lo));
+    }
+  if (hop_cand_hits (k, buf, lo, len, &pick, &hit) != 1)
+    {
+      return 0;
+    }
+  hop_vote (k, hit, pick);
   return pick;
 }
 
@@ -591,53 +607,71 @@ thr_resume_anchor (int v, int st)
     }
 }
 
+/* the buffers of thr_wait_counts, allocated once; 0 when all are there */
+static int32_t *wc_vals = NULL, *wc_st = NULL;
+static unsigned char *wc_okv = NULL, *wc_oks = NULL;
+
+static int
+wait_bufs (void)
+{
+  if ((wc_vals == NULL
+       && (wc_vals = malloc ((size_t) thr_geom.count * sizeof (int32_t))) == NULL)
+      || (wc_st == NULL
+	  && (wc_st = malloc ((size_t) thr_geom.count * sizeof (int32_t))) == NULL)
+      || (wc_okv == NULL && (wc_okv = malloc ((size_t) thr_geom.count)) == NULL)
+      || (wc_oks == NULL && (wc_oks = malloc ((size_t) thr_geom.count)) == NULL))
+    {
+      return -1;
+    }
+  return 0;
+}
+
+/* slot k's resume_status read: counted on cnt when it is suspended */
+static void
+wait_count_one (int k, int *cnt, int *live)
+{
+  int v = wc_vals[k];
+
+  /* an entry whose read failed is neither live nor a vote on I-18 */
+  if (thr_ids[k] == 0 || !wc_okv[k] || (thr_geom.has_status && !wc_oks[k]))
+    {
+      return;
+    }
+  if (v < 0 || v >= THR_RESUME_MAX)
+    {
+      resume_strike (0);	/* a torn or failed read of one entry */
+      return;
+    }
+  (*live)++;
+  /* resume_status keeps the last reason: a thread counts only while it is
+   * suspended (I-20).  CS readers wait without TS_WAIT and keep code 7 after
+   * waking: they are counted from the CS reader queues below. */
+  if (v != 7 && (!thr_geom.has_status ? resume_suspended (v)
+		 : wc_st[k] == TS_WAIT && resume_suspended (v)))
+    {
+      cnt[v]++;
+    }
+}
+
 /* resume_status histogram over the live threads (one gather read);
  * 0 on success, -1 when the field is unavailable */
 int
 thr_wait_counts (int *cnt, int *live, int reader_cap)
 {
-  static int32_t *vals = NULL, *st = NULL;
-  static unsigned char *okv = NULL, *oks = NULL;
   int k;
 
   memset (cnt, 0, THR_RESUME_MAX * sizeof (int));
   *live = 0;
-  if (!thr_geom.has_resume || thr_ids == NULL
-      || (vals == NULL
-	  && (vals = malloc ((size_t) thr_geom.count * sizeof (int32_t))) == NULL)
-      || (st == NULL
-	  && (st = malloc ((size_t) thr_geom.count * sizeof (int32_t))) == NULL)
-      || (okv == NULL && (okv = malloc ((size_t) thr_geom.count)) == NULL)
-      || (oks == NULL && (oks = malloc ((size_t) thr_geom.count)) == NULL)
-      || thr_gather_field (1, thr_geom.off_resume, 4, vals, okv) != 0
+  if (!thr_geom.has_resume || thr_ids == NULL || wait_bufs () != 0
+      || thr_gather_field (1, thr_geom.off_resume, 4, wc_vals, wc_okv) != 0
       || (thr_geom.has_status
-	  && thr_gather_field (1, thr_geom.off_status, 4, st, oks) != 0))
+	  && thr_gather_field (1, thr_geom.off_status, 4, wc_st, wc_oks) != 0))
     {
       return -1;
     }
   for (k = 0; k < thr_geom.count; k++)
     {
-      int v = vals[k];
-
-      /* an entry whose read failed is neither live nor a vote on I-18 */
-      if (thr_ids[k] == 0 || !okv[k] || (thr_geom.has_status && !oks[k]))
-	{
-	  continue;
-	}
-      if (v < 0 || v >= THR_RESUME_MAX)
-	{
-	  resume_strike (0);	/* a torn or failed read of one entry */
-	  continue;
-	}
-      (*live)++;
-      /* resume_status keeps the last reason: a thread counts only while it
-       * is suspended (I-20).  CS readers wait without TS_WAIT and keep code 7
-       * after waking: they are counted from the CS reader queues below. */
-      if (v != 7 && (!thr_geom.has_status ? resume_suspended (v)
-		     : st[k] == TS_WAIT && resume_suspended (v)))
-	{
-	  cnt[v]++;
-	}
+      wait_count_one (k, cnt, live);
     }
   cnt[7] = reader_cap;		/* sum of waitR over the CS array */
   return thr_geom.has_resume ? 0 : -1;
@@ -647,10 +681,87 @@ static uint64_t thr_manager_sym = 0;	/* the probe's inputs, for a retry */
 static int thr_pid = 0;
 static double thr_retry_at = 0.0;
 
+/* readable region may end with the array: finish entry n, whose index is
+ * already visible, with what is left of it; the entry count */
+static int
+thr_image_tail (unsigned char *img, size_t have, int n)
+{
+  size_t rem = (size_t) (n + 1) * thr_geom.stride - have;
+
+  if (rem > 0 && rem < (size_t) thr_geom.stride
+      && (size_t) n * thr_geom.stride + thr_geom.off_index + 4 <= have
+      && mem_read (thr_geom.base + have, img + have, rem) == 0)
+    {
+      have += rem;
+      if (rd_i32 (img, (size_t) n * thr_geom.stride
+		  + thr_geom.off_index) == n + 1)
+	{
+	  n++;
+	}
+    }
+  return n;
+}
+
+/* count: grow the image in 1MB steps until the index sequence breaks or the
+ * memory behind the array ends; the image (or NULL), *count its entries */
+static unsigned char *
+thr_grow_image (int *count)
+{
+  size_t have = 0, step = (size_t) 1 << 20;
+  unsigned char *img = NULL;
+  int n = 0;
+
+  for (;;)
+    {
+      unsigned char *more;
+
+      if (have + step > THR_IMAGE_MAX)
+	{
+	  n = 0;		/* no engine has so many: a damaged target */
+	  break;
+	}
+      more = realloc (img, have + step);
+      if (more == NULL)
+	{
+	  break;
+	}
+      img = more;
+      if (mem_read (thr_geom.base + have, img + have, step) != 0)
+	{
+	  /* the mapping ends inside this chunk: retry smaller, down to one
+	   * entry */
+	  if (step > (size_t) thr_geom.stride)
+	    {
+	      step = step / 2 < (size_t) thr_geom.stride
+		? (size_t) thr_geom.stride : step / 2;
+	      continue;
+	    }
+	  n = thr_image_tail (img, have, n);
+	  break;
+	}
+      have += step;
+      while (n < THR_MAX && (size_t) (n + 1) * thr_geom.stride <= have
+	     && rd_i32 (img, (size_t) n * thr_geom.stride + thr_geom.off_index)
+	     == n + 1)
+	{
+	  n++;
+	}
+      if (n >= THR_MAX || (size_t) (n + 1) * thr_geom.stride <= have)
+	{
+	  break;		/* sequence ended inside the image */
+	}
+      step = (size_t) 1 << 20;
+    }
+  *count = n;
+  return img;
+}
+
 void
 thr_probe (uint64_t manager_sym, int pid)
 {
   uint64_t mobj;
+  unsigned char *img;
+  int n;
 
   thr_manager_sym = manager_sym;
   thr_pid = pid;
@@ -662,101 +773,37 @@ thr_probe (uint64_t manager_sym, int pid)
       deg_set (DEG_THREAD, 1);	/* degraded, not refused */
       return;
     }
-  /* count: grow the image in 1MB steps until the index sequence breaks or
-   * the memory behind the array ends */
   thr_geom.count = 0;
-  {
-    size_t have = 0, step = (size_t) 1 << 20;
-    unsigned char *img = NULL;
-    int n = 0;
-
-    for (;;)
-      {
-	unsigned char *more;
-
-	if (have + step > THR_IMAGE_MAX)
-	  {
-	    n = 0;		/* no engine has so many: a damaged target */
-	    break;
-	  }
-	more = realloc (img, have + step);
-	if (more == NULL)
-	  {
-	    break;
-	  }
-	img = more;
-	if (mem_read (thr_geom.base + have, img + have, step) != 0)
-	  {
-	    /* the mapping ends inside this chunk: retry smaller, down to
-	     * one entry */
-	    if (step > (size_t) thr_geom.stride)
-	      {
-		step = step / 2 < (size_t) thr_geom.stride
-		  ? (size_t) thr_geom.stride : step / 2;
-		continue;
-	      }
-	    /* readable region may end with the array: finish the entry whose
-	     * index is already visible */
-	    {
-	      size_t rem = (size_t) (n + 1) * thr_geom.stride - have;
-
-	      if (rem > 0 && rem < (size_t) thr_geom.stride
-		  && (size_t) n * thr_geom.stride + thr_geom.off_index + 4 <= have
-		  && mem_read (thr_geom.base + have, img + have, rem) == 0)
-		{
-		  have += rem;
-		  if (rd_i32 (img, (size_t) n * thr_geom.stride
-			      + thr_geom.off_index) == n + 1)
-		    {
-		      n++;
-		    }
-		}
-	    }
-	    break;
-	  }
-	have += step;
-	while (n < THR_MAX && (size_t) (n + 1) * thr_geom.stride <= have
-	       && rd_i32 (img, (size_t) n * thr_geom.stride + thr_geom.off_index)
-	       == n + 1)
-	  {
-	    n++;
-	  }
-	if (n >= THR_MAX || (size_t) (n + 1) * thr_geom.stride <= have)
-	  {
-	    break;		/* sequence ended inside the image */
-	  }
-	step = (size_t) 1 << 20;
-      }
-    thr_geom.count = n;
-    if (n < CS_MIN_SAMPLES)
-      {
-	free (img);
-	thr_geom.base = 0;
-	deg_set (DEG_THREAD, 1);
-	return;
-      }
-    thr_probe_tran (img);
-    thr_publish ();
-    thr_probe_id (pid, img);	/* the probe image also serves the first screen */
-    if (thr_geom.has_id)
-      {
-	(void) thr_probe_resume (img);
-	thr_publish ();
-	(void) thr_probe_status (img);
-	thr_publish ();
-      }
-    thr_probe_next (img);
-    thr_publish ();
-    if (thr_keep_image)
-      {
-	free (thr_kept);
-	thr_kept = img;		/* the dump writes from this image */
-      }
-    else
-      {
-	free (img);
-      }
-  }
+  img = thr_grow_image (&n);
+  thr_geom.count = n;
+  if (n < CS_MIN_SAMPLES)
+    {
+      free (img);
+      thr_geom.base = 0;
+      deg_set (DEG_THREAD, 1);
+      return;
+    }
+  thr_probe_tran (img);
+  thr_publish ();
+  thr_probe_id (pid, img);	/* the probe image also serves the first screen */
+  if (thr_geom.has_id)
+    {
+      (void) thr_probe_resume (img);
+      thr_publish ();
+      (void) thr_probe_status (img);
+      thr_publish ();
+    }
+  thr_probe_next (img);
+  thr_publish ();
+  if (thr_keep_image)
+    {
+      free (thr_kept);
+      thr_kept = img;		/* the dump writes from this image */
+    }
+  else
+    {
+      free (img);
+    }
   /* the probe image was just read: the first re-probe waits the back-off */
   sched_start (&reprobe, (time_t) mono_s ());
   thr_publish ();
@@ -794,6 +841,83 @@ thr_probe_retry (void)
 #endif
 }
 
+/* I-19 settles on queue hops (votes), not by re-reading the image.  The
+ * wait fields (I-18, I-20) are retried until they settle; an entry field
+ * that failed at start (I-15..I-17) only in the fast rounds - a build that
+ * lacks it would otherwise re-read the array for the whole run */
+static int
+thr_probe_settled (int *waits_settled)
+{
+  *waits_settled = f_resume.state == FIELD_SET && f_status.state != FIELD_NONE;
+  return *waits_settled
+    && ((f_tran.state && f_id.state && f_tid.state) || sched_slow (&reprobe));
+}
+
+/* the task list is the one remembered (tasks freed); else it is remembered
+ * and, while the wait fields are unsettled, a slow-phase try comes sooner */
+static int
+thr_tasks_same (int *tasks, int ntask, int waits_settled)
+{
+  if (ntask == thr_ntasks && thr_tasks != NULL
+      && memcmp (tasks, thr_tasks, (size_t) ntask * sizeof (int)) == 0)
+    {
+      free (tasks);
+      return 1;
+    }
+  thr_tasks_remember (tasks, ntask);
+  if (sched_slow (&reprobe) && !waits_settled)
+    {
+      sched_sooner (&reprobe, REPROBE_CHANGE_S);	/* an elastic pool changes often */
+    }
+  return 0;
+}
+
+/* the unsettled fields probed again on a fresh array image */
+static void
+thr_reprobe_fields (const unsigned char *img)
+{
+  int was;
+
+  if (f_tran.state == FIELD_NONE)
+    {
+      thr_probe_tran (img);
+    }
+  if (f_id.state == FIELD_NONE || f_tid.state == FIELD_NONE)
+    {
+      thr_probe_id (target_pid, img);
+    }
+  else
+    {
+      (void) thr_ids_load (img);
+      thr_tids_fill_all ();
+    }
+  thr_publish ();
+  if (!thr_geom.has_id)
+    {
+      return;			/* the fields below need the m_id table */
+    }
+  was = f_resume.state != FIELD_NONE ? f_resume.off : -1;
+  if (f_resume.state != FIELD_SET)
+    {
+      (void) thr_probe_resume (img);
+    }
+  if (f_resume.state != FIELD_NONE && f_resume.off != was)
+    {
+      resume_dependents_clear ();	/* found or moved */
+    }
+  thr_publish ();
+  if (f_status.state == FIELD_NONE)
+    {
+      (void) thr_probe_status (img);
+      thr_publish ();
+    }
+  if (f_next.state != FIELD_SET)
+    {
+      thr_probe_next (img);
+      thr_publish ();
+    }
+}
+
 /* once a second: m_id / tid tables rebuilt by two gathers when the task
  * list (procfs) changed; an unsettled probe re-reads the array image on
  * its schedule, and a change only brings a slow-phase try forward */
@@ -814,30 +938,12 @@ thr_cache_refresh (void)
     {
       return;
     }
-  /* I-19 settles on queue hops (votes), not by re-reading the image.  The
-   * wait fields (I-18, I-20) are retried until they settle; an entry field
-   * that failed at start (I-15..I-17) only in the fast rounds - a build
-   * that lacks it would otherwise re-read the array for the whole run */
-  waits_settled = f_resume.state == FIELD_SET && f_status.state != FIELD_NONE;
-  settled = waits_settled
-    && ((f_tran.state && f_id.state && f_tid.state) || sched_slow (&reprobe));
-  if (ntask == thr_ntasks && thr_tasks != NULL
-      && memcmp (tasks, thr_tasks, (size_t) ntask * sizeof (int)) == 0)
+  settled = thr_probe_settled (&waits_settled);
+  /* same threads: only an unsettled probe is retried, on the schedule */
+  if (thr_tasks_same (tasks, ntask, waits_settled)
+      && (settled || !sched_due (&reprobe, now)))
     {
-      free (tasks);
-      /* same threads: only an unsettled probe is retried, on the schedule */
-      if (settled || !sched_due (&reprobe, now))
-	{
-	  return;
-	}
-    }
-  else
-    {
-      thr_tasks_remember (tasks, ntask);
-      if (sched_slow (&reprobe) && !waits_settled)
-	{
-	  sched_sooner (&reprobe, REPROBE_CHANGE_S);	/* an elastic pool changes often */
-	}
+      return;
     }
   if (settled || !sched_due (&reprobe, now))
     {
@@ -854,44 +960,7 @@ thr_cache_refresh (void)
     {
       return;
     }
-  if (f_tran.state == FIELD_NONE)
-    {
-      thr_probe_tran (img);
-    }
-  if (f_id.state == FIELD_NONE || f_tid.state == FIELD_NONE)
-    {
-      thr_probe_id (target_pid, img);
-    }
-  else
-    {
-      (void) thr_ids_load (img);
-      thr_tids_fill_all ();
-    }
-  thr_publish ();
-  if (thr_geom.has_id)		/* the fields below need the m_id table */
-    {
-      int was = f_resume.state != FIELD_NONE ? f_resume.off : -1;
-
-      if (f_resume.state != FIELD_SET)
-	{
-	  (void) thr_probe_resume (img);
-	}
-      if (f_resume.state != FIELD_NONE && f_resume.off != was)
-	{
-	  resume_dependents_clear ();	/* found or moved */
-	}
-      thr_publish ();
-      if (f_status.state == FIELD_NONE)
-	{
-	  (void) thr_probe_status (img);
-	  thr_publish ();
-	}
-      if (f_next.state != FIELD_SET)
-	{
-	  thr_probe_next (img);
-	  thr_publish ();
-	}
-    }
+  thr_reprobe_fields (img);
   free (img);
 }
 
@@ -911,6 +980,40 @@ thr_index_of_tid_mem (uint64_t tid)
   return hit != NULL ? hit->slot : -1;
 }
 
+/* the head's entry (buf) checks I-18 / I-20 while the CS field at anchor_at
+ * still names it (first); 1 when checked */
+static int
+hop_anchor (uint64_t anchor_at, uint64_t first, const unsigned char *buf, int lo)
+{
+  uint64_t still;
+
+  if (anchor_at == 0 || !thr_geom.has_resume
+      || mem_read (anchor_at, &still, 8) != 0 || still != first)
+    {
+      return 0;
+    }
+  thr_resume_anchor (rd_i32 (buf, (size_t) (thr_geom.off_resume - lo)),
+		     thr_geom.has_status
+		     ? rd_i32 (buf, (size_t) (thr_geom.off_status - lo)) : -1);
+  return 1;
+}
+
+/* slot k is among the first n of idx */
+static int
+idx_has (const int *idx, int n, int k)
+{
+  int j;
+
+  for (j = 0; j < n; j++)
+    {
+      if (idx[j] == k)
+	{
+	  return 1;
+	}
+    }
+  return 0;
+}
+
 /* follow waiting_writers_queue from its head; every hop must land on an
  * in-array entry.  Returns the number of indices stored (<= max), with
  * each hop's tran_index in tran (may be NULL).  anchor_at (the CS field
@@ -924,23 +1027,18 @@ thr_waiters_mem (uint64_t head, int *idx, int *tran, int max, uint64_t anchor_at
   uint64_t first = head;
   int n = 0, lo, len = hop_span (&lo);
   unsigned char *buf = hop_buf;
-  uint64_t still;
 
   while (head != 0 && n < max && len > 0)
     {
-      int k = slot_of_ptr (head), j;
+      int k = slot_of_ptr (head);
 
       /* one read per hop; a served waiter may be queued elsewhere now */
       if (k < 0 || hop_read (k, buf, lo, len) != 0)
 	{
 	  break;
 	}
-      if (anchor_at != 0 && n == 0 && thr_geom.has_resume
-	  && mem_read (anchor_at, &still, 8) == 0 && still == first)
+      if (n == 0 && hop_anchor (anchor_at, first, buf, lo))
 	{
-	  thr_resume_anchor (rd_i32 (buf, (size_t) (thr_geom.off_resume - lo)),
-			     thr_geom.has_status
-			     ? rd_i32 (buf, (size_t) (thr_geom.off_status - lo)) : -1);
 	  len = hop_span (&lo);	/* the anchor may drop fields */
 	  if (len <= 0)
 	    {
@@ -951,12 +1049,9 @@ thr_waiters_mem (uint64_t head, int *idx, int *tran, int max, uint64_t anchor_at
 	{
 	  break;
 	}
-      for (j = 0; j < n; j++)
+      if (idx_has (idx, n, k))
 	{
-	  if (idx[j] == k)
-	    {
-	      return n;		/* cycle: a torn read, stop here */
-	    }
+	  return n;		/* cycle: a torn read, stop here */
 	}
       if (tran != NULL)
 	{
@@ -1000,6 +1095,54 @@ thr_waiters_mem2 (uint64_t head, uint64_t head2, int *idx, int *tran, int max,
   return n;
 }
 
+/* the OS tid and name of slot k (m_id tid in the image): only when the
+ * current m_id of the slot is the image's, the same thread */
+static void
+thr_dump_os (FILE * f, int k, uint64_t tid)
+{
+  char comm[OS_COMM_LEN];
+
+  if (!thr_geom.has_tid || tid == 0 || thr_ids == NULL || thr_ids[k] != tid)
+    {
+      return;
+    }
+  (void) os_task_comm (target_pid, thr_tid_of (k), comm, sizeof (comm));
+  fprintf (f, ",\"os_tid\":%d,\"comm\":", thr_tid_of (k));
+  json_fstr (f, comm);
+}
+
+/* entry k of the image as a JSON element, when it has a thread id, a
+ * transaction or a waiter link; 1 when written */
+static int
+thr_dump_entry (FILE * f, const unsigned char *img, int k, int first)
+{
+  size_t e = (size_t) k * thr_geom.stride + thr_geom.off_index;
+  uint64_t tid = thr_geom.has_id
+    ? rd_u64 (img, (size_t) k * thr_geom.stride + thr_geom.off_id) : 0;
+  int32_t tran = thr_geom.has_tran
+    ? rd_i32 (img, e + thr_geom.off_tran) : -1;
+  uint64_t next = thr_geom.off_next >= 0
+    ? rd_u64 (img, (size_t) k * thr_geom.stride + thr_geom.off_next) : 0;
+  int nk = next != 0 ? thr_index_of_ptr (next) : -1;
+
+  if (tid == 0 && tran == -1 && next == 0)
+    {
+      return 0;
+    }
+  fprintf (f, "%s{\"slot\":%d,\"index\":%d,\"tid\":\"0x%llx\","
+	   "\"tran\":%d,\"next_wait\":\"0x%llx\",\"next_wait_index\":%d",
+	   first ? "" : ",", k, rd_i32 (img, e), (unsigned long long) tid,
+	   tran, (unsigned long long) next, nk >= 0 ? THR_INDEX (nk) : -1);
+  thr_dump_os (f, k, tid);
+  if (thr_geom.has_resume)
+    {
+      fprintf (f, ",\"resume_status\":%d",
+	       rd_i32 (img, (size_t) k * thr_geom.stride + (size_t) thr_geom.off_resume));
+    }
+  fprintf (f, "}\n");
+  return 1;
+}
+
 /* thread entry table as JSON (detail dump): geometry, then every entry that
  * has a thread id, a transaction or a waiter link */
 void
@@ -1024,40 +1167,10 @@ thr_dump (FILE * f)
 	   thr_geom.has_status, thr_geom.off_status);
   for (k = 0; img != NULL && k < thr_geom.count; k++)
     {
-      size_t e = (size_t) k * thr_geom.stride + thr_geom.off_index;
-      uint64_t tid = thr_geom.has_id
-	? rd_u64 (img, (size_t) k * thr_geom.stride + thr_geom.off_id) : 0;
-      int32_t tran = thr_geom.has_tran
-	? rd_i32 (img, e + thr_geom.off_tran) : -1;
-      uint64_t next = thr_geom.off_next >= 0
-	? rd_u64 (img, (size_t) k * thr_geom.stride + thr_geom.off_next) : 0;
-      int nk = next != 0 ? thr_index_of_ptr (next) : -1;
-
-      if (tid == 0 && tran == -1 && next == 0)
+      if (thr_dump_entry (f, img, k, first))
 	{
-	  continue;
+	  first = 0;
 	}
-      fprintf (f, "%s{\"slot\":%d,\"index\":%d,\"tid\":\"0x%llx\","
-	       "\"tran\":%d,\"next_wait\":\"0x%llx\",\"next_wait_index\":%d",
-	       first ? "" : ",", k, rd_i32 (img, e), (unsigned long long) tid,
-	       tran, (unsigned long long) next, nk >= 0 ? THR_INDEX (nk) : -1);
-      /* the OS tid belongs to the current m_id of the slot: only when the
-       * image shows the same thread */
-      if (thr_geom.has_tid && tid != 0 && thr_ids != NULL && thr_ids[k] == tid)
-	{
-	  char comm[OS_COMM_LEN];
-
-	  (void) os_task_comm (target_pid, thr_tid_of (k), comm, sizeof (comm));
-	  fprintf (f, ",\"os_tid\":%d,\"comm\":", thr_tid_of (k));
-	  json_fstr (f, comm);
-	}
-      if (thr_geom.has_resume)
-	{
-	  fprintf (f, ",\"resume_status\":%d",
-		   rd_i32 (img, (size_t) k * thr_geom.stride + (size_t) thr_geom.off_resume));
-	}
-      fprintf (f, "}\n");
-      first = 0;
     }
   fprintf (f, "]}");
   if (img != thr_kept)

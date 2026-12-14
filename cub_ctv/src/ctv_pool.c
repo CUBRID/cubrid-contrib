@@ -30,6 +30,33 @@ static const char *pool_type_names[] =
 static unsigned char *probe_head = NULL;	/* head chunk image of the probe */
 static uint64_t probe_head_addr = 0;
 
+/* I-12 on one chunk image of n entries: types 0..4, in_use agrees with the
+ * non-NONE count, 'next' 0 or a type-valid entry */
+static int
+pool_chunk_ok (const unsigned char *raw, int n)
+{
+  uint64_t nxt = rd_u64 (raw, CHUNK_OFF_NEXT (n));
+  int32_t in_use = rd_i32 (raw, CHUNK_OFF_INUSE (n));
+  int k, used = 0, types_ok = 1;
+  unsigned char head[4];
+
+  for (k = 0; k < n && types_ok; k++)
+    {
+      int32_t t = rd_i32 (raw, (size_t) k * STATS_SIZE);
+
+      types_ok = t >= 0 && t <= ST_TYPE_MUTEX;
+      used += t != 0;
+    }
+  if (!(types_ok && in_use >= 0 && in_use <= n
+	&& used - in_use <= 2 && in_use - used <= 2))
+    {
+      return 0;
+    }
+  return nxt == 0
+    || (mem_read (nxt, head, 4) == 0
+	&& rd_i32 (head, 0) >= 0 && rd_i32 (head, 0) <= ST_TYPE_MUTEX);
+}
+
 /* I-12: chunk entry count = the candidate N where every entry's type is
  * 0..4, in_use matches the non-NONE count (+-2 for concurrent updates)
  * and 'next' is 0 or points at a type-valid entry */
@@ -48,32 +75,8 @@ pool_probe_entries (uint64_t pool_addr)
   for (i = 0; i < sizeof (cands) / sizeof (cands[0]); i++)
     {
       int n = cands[i];
-      int ok = 0;
 
-      if (mem_read (pool_addr, raw, CHUNK_BYTES (n)) == 0)
-	{
-	  uint64_t nxt = rd_u64 (raw, CHUNK_OFF_NEXT (n));
-	  int32_t in_use = rd_i32 (raw, CHUNK_OFF_INUSE (n));
-	  int k, used = 0, types_ok = 1;
-
-	  for (k = 0; k < n && types_ok; k++)
-	    {
-	      int32_t t = rd_i32 (raw, (size_t) k * STATS_SIZE);
-
-	      types_ok = t >= 0 && t <= ST_TYPE_MUTEX;
-	      used += t != 0;
-	    }
-	  if (types_ok && in_use >= 0 && in_use <= n
-	      && used - in_use <= 2 && in_use - used <= 2)
-	    {
-	      unsigned char head[4];
-
-	      ok = nxt == 0
-		|| (mem_read (nxt, head, 4) == 0
-		    && rd_i32 (head, 0) >= 0 && rd_i32 (head, 0) <= ST_TYPE_MUTEX);
-	    }
-	}
-      if (ok)
+      if (mem_read (pool_addr, raw, CHUNK_BYTES (n)) == 0 && pool_chunk_ok (raw, n))
 	{
 	  /* the head chunk as read here is the walk's first hop */
 	  free (probe_head);
@@ -89,6 +92,98 @@ pool_probe_entries (uint64_t pool_addr)
 
 #define GROUP_HASH 4096	/* power of two > 2 * POOL_MAX_GROUPS */
 
+/* the state of one pool walk */
+typedef struct
+{
+  POOL_GROUP *g;
+  int maxg, ng, total;
+  unsigned short *gh;		/* (type, name) hash: group index + 1, 0 = empty */
+  int *truncated;
+  FILE *dump;
+} POOL_WALK;
+
+/* the hash slot of (type, name): its group's, or the empty one to take */
+static unsigned
+pool_group_slot (const POOL_WALK * pw, int32_t type, const char *name)
+{
+  unsigned h = (unsigned) fnv (fnv (FNV_SEED, &type, sizeof (type)),
+			       name, strlen (name));
+
+  for (h &= GROUP_HASH - 1; pw->gh[h] != 0; h = (h + 1) & (GROUP_HASH - 1))
+    {
+      if (pw->g[pw->gh[h] - 1].type == type && strcmp (pw->g[pw->gh[h] - 1].name, name) == 0)
+	{
+	  break;
+	}
+    }
+  return h;
+}
+
+/* entry i of the chunk image (at address chunk, hop-th of the chain): to the
+ * dump, and into its (type, name) group */
+static void
+pool_take_entry (POOL_WALK * pw, uint64_t chunk, int hop, int i, unsigned char *raw)
+{
+  STATS_VIEW v;
+  char name[NAME_MAX_LEN];
+  int k;
+  unsigned slot;
+
+  stats_untear (chunk + (uint64_t) i * STATS_SIZE, raw + (size_t) i * STATS_SIZE);
+  if (stats_decode (raw + (size_t) i * STATS_SIZE, &v) != 0)
+    {
+      return;
+    }
+  (void) name_of (v.name_ptr, name, sizeof (name));
+  pw->total++;
+  if (pw->dump != NULL)
+    {
+      fprintf (pw->dump, "%s{\"chunk\":%d,\"entry\":%d,\"type\":\"%s\","
+	       "\"name\":", pw->total > 1 ? "," : "", hop, i,
+	       pool_type_names[v.type]);
+      json_fstr (pw->dump, name);
+      fprintf (pw->dump, ",\"nenter\":%u,\"nwait\":%u,\"nreenter\":%u,"
+	       "\"total_ms\":%.3f,\"max_ms\":%.3f}\n", v.nenter,
+	       v.nwait, v.nreenter, v.total_ms, v.max_ms);
+    }
+  slot = pool_group_slot (pw, v.type, name);
+  k = pw->gh[slot] != 0 ? pw->gh[slot] - 1 : pw->ng;
+  if (k == pw->ng)
+    {
+      if (pw->ng >= pw->maxg)
+	{
+	  if (*pw->truncated == -1)
+	    {
+	      *pw->truncated = POOL_GROUPS_CAPPED;	/* chain fine, groups capped */
+	    }
+	  return;
+	}
+      memset (&pw->g[pw->ng], 0, sizeof (pw->g[pw->ng]));
+      pw->g[pw->ng].type = v.type;
+      snprintf (pw->g[pw->ng].name, sizeof (pw->g[pw->ng].name), "%s", name);
+      pw->gh[slot] = ++pw->ng;
+    }
+  pw->g[k].cnt++;
+  pw->g[k].nenter += v.nenter;
+  if (v.max_ms > pw->g[k].max_ms)
+    {
+      pw->g[k].max_ms = v.max_ms;
+    }
+}
+
+/* chunk was visited before in this walk (the first hop entries of visited) */
+static int
+pool_seen (const uint64_t * visited, int hop, uint64_t chunk)
+{
+  int i;
+
+  for (i = 0; i < hop && visited[i] != chunk; i++)
+    {
+      ;
+    }
+  return i < hop;
+}
+
 /* walk the chain, grouping entries by (type, name); *truncated = chunk index
  * where the walk stopped early, or -1.  Returns the group count.  nwait is
  * not grouped: the engine counts it only for critical sections (CS table) */
@@ -97,9 +192,9 @@ pool_walk (uint64_t pool_addr, int nent, POOL_GROUP * g, int maxg,
 	   int *truncated, FILE * dump)
 {
   uint64_t chunk = pool_addr;
-  int ng = 0, hop = 0, total = 0;
+  int hop = 0;
+  POOL_WALK pw;
   unsigned short *gh = calloc (GROUP_HASH, sizeof (unsigned short));
-  unsigned slot = 0;
 
   unsigned char *raw = malloc (CHUNK_BYTES (nent));
 
@@ -111,23 +206,26 @@ pool_walk (uint64_t pool_addr, int nent, POOL_GROUP * g, int maxg,
       *truncated = POOL_NO_MEMORY;
       return 0;
     }
+  pw.g = g;
+  pw.maxg = maxg;
+  pw.ng = 0;
+  pw.total = 0;
+  pw.gh = gh;
+  pw.truncated = truncated;
+  pw.dump = dump;
   while (chunk != 0)
     {
       static uint64_t visited[POOL_MAX_CHUNKS];
       int i;
 
-      if (hop >= POOL_MAX_CHUNKS || total >= POOL_MAX_ENTRIES)
+      if (hop >= POOL_MAX_CHUNKS || pw.total >= POOL_MAX_ENTRIES)
 	{
 	  *truncated = hop;
 	  break;
 	}
       /* a chunk seen before (torn read, reused memory): stop, or every
        * group would be counted again */
-      for (i = 0; i < hop && visited[i] != chunk; i++)
-	{
-	  ;
-	}
-      if (i < hop)
+      if (pool_seen (visited, hop, chunk))
 	{
 	  *truncated = POOL_CHAIN_LOOP;
 	  break;
@@ -144,70 +242,14 @@ pool_walk (uint64_t pool_addr, int nent, POOL_GROUP * g, int maxg,
 	}
       for (i = 0; i < nent; i++)
 	{
-	  STATS_VIEW v;
-	  char name[NAME_MAX_LEN];
-	  int k;
-
-	  stats_untear (chunk + (uint64_t) i * STATS_SIZE, raw + (size_t) i * STATS_SIZE);
-	  if (stats_decode (raw + (size_t) i * STATS_SIZE, &v) != 0)
-	    {
-	      continue;
-	    }
-	  (void) name_of (v.name_ptr, name, sizeof (name));
-	  total++;
-	  if (dump != NULL)
-	    {
-	      fprintf (dump, "%s{\"chunk\":%d,\"entry\":%d,\"type\":\"%s\","
-		       "\"name\":", total > 1 ? "," : "", hop, i,
-		       pool_type_names[v.type]);
-	      json_fstr (dump, name);
-	      fprintf (dump, ",\"nenter\":%u,\"nwait\":%u,\"nreenter\":%u,"
-		       "\"total_ms\":%.3f,\"max_ms\":%.3f}\n", v.nenter,
-		       v.nwait, v.nreenter, v.total_ms, v.max_ms);
-	    }
-	  /* (type, name) -> group through a hash of the walk */
-	  {
-	    unsigned h = (unsigned) fnv (fnv (FNV_SEED, &v.type, sizeof (v.type)),
-					 name, strlen (name));
-
-	    for (h &= GROUP_HASH - 1; gh[h] != 0; h = (h + 1) & (GROUP_HASH - 1))
-	      {
-		if (g[gh[h] - 1].type == v.type && strcmp (g[gh[h] - 1].name, name) == 0)
-		  {
-		    break;
-		  }
-	      }
-	    k = gh[h] != 0 ? gh[h] - 1 : ng;
-	    slot = h;
-	  }
-	  if (k == ng)
-	    {
-	      if (ng >= maxg)
-		{
-		  if (*truncated == -1)
-		    {
-		      *truncated = POOL_GROUPS_CAPPED;	/* chain fine, groups capped */
-		    }
-		  continue;
-		}
-	      memset (&g[ng], 0, sizeof (g[ng]));
-	      g[ng].type = v.type;
-	      snprintf (g[ng].name, sizeof (g[ng].name), "%s", name);
-	      gh[slot] = ++ng;
-	    }
-	  g[k].cnt++;
-	  g[k].nenter += v.nenter;
-	  if (v.max_ms > g[k].max_ms)
-	    {
-	      g[k].max_ms = v.max_ms;
-	    }
+	  pool_take_entry (&pw, chunk, hop, i, raw);
 	}
       chunk = rd_u64 (raw, CHUNK_OFF_NEXT (nent));
       hop++;
     }
   free (raw);
   free (gh);
-  return ng;
+  return pw.ng;
 }
 
 /* CSECT entries are the CS table itself and are not repeated here */

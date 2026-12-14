@@ -93,6 +93,33 @@ int layout_detail = 0;
 
 const char *detail_filter = NULL;	/* --detail NAME|IX, NULL = all */
 
+/* the LABEL style of tran_text */
+static void
+tran_label (int tran, int r, int have, const TRAN_IDENT * id, const char *gone,
+	    char *buf, size_t n)
+{
+  if (tran == 0)
+    {
+      snprintf (buf, n, M ("engine (system tran 0)", "엔진 (system tran 0)"));
+    }
+  else if (r == 2)
+    {
+      snprintf (buf, n, "tran %d (pid %d%s)", tran, id->cpid, gone);
+    }
+  else if (have)
+    {
+      snprintf (buf, n, "tran %d (%s pid %d%s)", tran, id->program, id->cpid, gone);
+    }
+  else if (tran > 0)
+    {
+      snprintf (buf, n, "tran %d", tran);
+    }
+  else
+    {
+      snprintf (buf, n, "-");
+    }
+}
+
 /* one transaction seen with client pid cpid as text: SHORT " user program"
  * / " system" (after a "tran N"), LABEL "tran N (program pid P)" / "engine
  * (system tran 0)"; a client that has left the slot, or whose user changed
@@ -127,26 +154,7 @@ tran_text (int tran, int cpid, int style, char *buf, size_t n)
 	}
       return buf;
     }
-  if (tran == 0)
-    {
-      snprintf (buf, n, M ("engine (system tran 0)", "엔진 (system tran 0)"));
-    }
-  else if (r == 2)
-    {
-      snprintf (buf, n, "tran %d (pid %d%s)", tran, id.cpid, gone);
-    }
-  else if (have)
-    {
-      snprintf (buf, n, "tran %d (%s pid %d%s)", tran, id.program, id.cpid, gone);
-    }
-  else if (tran > 0)
-    {
-      snprintf (buf, n, "tran %d", tran);
-    }
-  else
-    {
-      snprintf (buf, n, "-");
-    }
+  tran_label (tran, r, have, &id, gone, buf, n);
   return buf;
 }
 
@@ -193,6 +201,123 @@ chain_count (int nw, uint32_t waitw, int seen, char *buf, size_t n)
   return buf;
 }
 
+/* the three texts of an owner block and their fill offsets */
+typedef struct
+{
+  char *one, *l1, *l2;
+  size_t onen, l1n, l2n;
+  size_t o, a, b;
+} OWNER_TAG;
+
+/* who holds it: the start of "one" and of "l1" */
+static void
+owner_who (OWNER_TAG * t, int tran_index, int thr, int r, int have_id, const TRAN_IDENT * id)
+{
+  if (owner_is_system (tran_index, thr))
+    {
+      /* system tran, or an engine thread holding it without a tran (the
+       * sampler counts both as tran 0) */
+      const OS_THR *os = thr >= 0 ? view_os_of (thr) : NULL;
+      const char *nm = os != NULL && os->comm[0] ? os->comm : "";
+
+      buf_cat (t->one, t->onen, &t->o, "  [system%s%s", nm[0] ? " " : "", nm);
+      buf_cat (t->l1, t->l1n, &t->a, "owner  system%s%s", nm[0] ? " " : "", nm);
+    }
+  else if (have_id)
+    {
+      buf_cat (t->one, t->onen, &t->o, "  [%s@%s %s pid=%d", id->user,
+		     id->host, id->program, id->cpid);
+      buf_cat (t->l1, t->l1n, &t->a, "owner  %s@%s %s pid=%d login=%s ip=%s",
+		     id->user, id->host, id->program, id->cpid, id->login, id->ip);
+    }
+  else if (r == 2)
+    {
+      buf_cat (t->one, t->onen, &t->o, "  [tran %d pid=%d", tran_index, id->cpid);
+      buf_cat (t->l1, t->l1n, &t->a, "owner  tran %d pid=%d", tran_index, id->cpid);
+    }
+  else if (tran_index >= 1)
+    {
+      buf_cat (t->one, t->onen, &t->o, "  [tran %d", tran_index);
+      buf_cat (t->l1, t->l1n, &t->a, "owner  tran %d", tran_index);
+    }
+}
+
+/* thread, trid and the client's state after the holder */
+static void
+owner_marks (OWNER_TAG * t, int tran_index, int cpid, int thr, int r, int32_t trid)
+{
+  if (thr >= 0)
+    {
+      buf_cat (t->one, t->onen, &t->o, " thr=%d", THR_INDEX (thr));
+      buf_cat (t->l1, t->l1n, &t->a, "  thr=%d", THR_INDEX (thr));
+    }
+  if ((r == 0 || r == 3) && view.has_trid)
+    {
+      buf_cat (t->one, t->onen, &t->o, " trid=%d", trid);
+      buf_cat (t->l1, t->l1n, &t->a, "  trid=%d", trid);
+    }
+  if (r == 1 || r == 2)
+    {
+      buf_cat (t->one, t->onen, &t->o, "%s", M (" disconnected", " 접속 종료"));
+      buf_cat (t->l1, t->l1n, &t->a, "  %s", M ("disconnected", "접속 종료"));
+    }
+  else if (r == 3)
+    {
+      TRAN_IDENT was;
+
+      if (view_identity_was (tran_index, cpid, &was) == 0)
+	{
+	  buf_cat (t->one, t->onen, &t->o, M (" user was %s", " 이전 사용자 %s"), was.user);
+	  buf_cat (t->l1, t->l1n, &t->a, M ("  user was %s", "  이전 사용자 %s"), was.user);
+	}
+    }
+  buf_cat (t->one, t->onen, &t->o, "]");
+}
+
+/* the writer wait chain: the end of "one" and all of "l2" */
+static void
+owner_chain (OWNER_TAG * t, uint64_t wq, int seen_cs, uint32_t waitw)
+{
+  int widx[THR_WAITERS_MAX], wtran[THR_WAITERS_MAX], wcpid[THR_WAITERS_MAX], nw, i;
+  char cnt[48];
+
+  nw = chain_of (wq, seen_cs, widx, wtran, wcpid);
+  for (i = 0; i < nw; i++)
+    {
+      int tr = wtran[i];
+      char ts[160], h1[64], h2[256];
+
+      snprintf (h1, sizeof (h1), "%s thr=%d", i ? "," : "  {wq:",
+		THR_INDEX (widx[i]));
+      snprintf (h2, sizeof (h2), "%sthr=%d", i ? " -> " : "wq     ",
+		THR_INDEX (widx[i]));
+      if (tr >= 0)
+	{
+	  size_t n1 = strlen (h1), n2 = strlen (h2);
+
+	  snprintf (h1 + n1, sizeof (h1) - n1, "(tran %d)", tr);
+	  snprintf (h2 + n2, sizeof (h2) - n2, "(tran %d%s)", tr,
+		    tran_text (tr, wcpid[i], TRAN_TEXT_SHORT, ts, sizeof (ts)));
+	}
+      /* a hop is added whole or not at all; the count still closes the line */
+      if (t->o + strlen (h1) + TAG_TAIL_RESERVE >= t->onen
+	  || t->b + strlen (h2) + TAG_TAIL_RESERVE >= t->l2n)
+	{
+	  buf_cat (t->one, t->onen, &t->o, ",..");
+	  buf_cat (t->l2, t->l2n, &t->b, " -> ..");
+	  break;
+	}
+      buf_cat (t->one, t->onen, &t->o, "%s", h1);
+      buf_cat (t->l2, t->l2n, &t->b, "%s", h2);
+    }
+  if (nw > 0)
+    {
+      chain_count (nw, waitw, seen_cs >= 0, cnt, sizeof (cnt));
+      buf_cat (t->one, t->onen, &t->o, " %s}", cnt);
+      buf_cat (t->l2, t->l2n, &t->b, "  %s", cnt);
+    }
+}
+
 /* owner + writer wait queue of one CS, in two shapes:
  *   one : "  [user@host program pid=N thr=T trid=X]  {wq: thr=A(tran 1), ..}"
  *   l1  : "owner  user@host program pid=N login=.. ip=.. thr=T trid=X"
@@ -206,9 +331,7 @@ owner_block (int tran_index, int cpid, uint64_t owner_tid, uint64_t wq, int seen
   TRAN_IDENT id;
   int32_t trid = 0;
   int thr = view_slot_of_tid (owner_tid), have_id = 0, r;
-  int widx[THR_WAITERS_MAX], wtran[THR_WAITERS_MAX], wcpid[THR_WAITERS_MAX], nw, i;
-  size_t o = 0, a = 0, b = 0;
-  char cnt[48];
+  OWNER_TAG t = { one, l1, l2, onen, l1n, l2n, 0, 0, 0 };
 
   one[0] = l1[0] = l2[0] = '\0';
   r = tran_index >= 1 ? view_identity_seen (tran_index, cpid, &id, &trid) : -1;
@@ -216,97 +339,12 @@ owner_block (int tran_index, int cpid, uint64_t owner_tid, uint64_t wq, int seen
     {
       have_id = 1;
     }
-  if (owner_is_system (tran_index, thr))
+  owner_who (&t, tran_index, thr, r, have_id, &id);
+  if (t.o > 0)
     {
-      /* system tran, or an engine thread holding it without a tran (the
-       * sampler counts both as tran 0) */
-      const OS_THR *os = thr >= 0 ? view_os_of (thr) : NULL;
-      const char *nm = os != NULL && os->comm[0] ? os->comm : "";
-
-      buf_cat (one, onen, &o, "  [system%s%s", nm[0] ? " " : "", nm);
-      buf_cat (l1, l1n, &a, "owner  system%s%s", nm[0] ? " " : "", nm);
+      owner_marks (&t, tran_index, cpid, thr, r, trid);
     }
-  else if (have_id)
-    {
-      buf_cat (one, onen, &o, "  [%s@%s %s pid=%d", id.user,
-		     id.host, id.program, id.cpid);
-      buf_cat (l1, l1n, &a, "owner  %s@%s %s pid=%d login=%s ip=%s",
-		     id.user, id.host, id.program, id.cpid, id.login, id.ip);
-    }
-  else if (r == 2)
-    {
-      buf_cat (one, onen, &o, "  [tran %d pid=%d", tran_index, id.cpid);
-      buf_cat (l1, l1n, &a, "owner  tran %d pid=%d", tran_index, id.cpid);
-    }
-  else if (tran_index >= 1)
-    {
-      buf_cat (one, onen, &o, "  [tran %d", tran_index);
-      buf_cat (l1, l1n, &a, "owner  tran %d", tran_index);
-    }
-  if (o > 0)
-    {
-      if (thr >= 0)
-	{
-	  buf_cat (one, onen, &o, " thr=%d", THR_INDEX (thr));
-	  buf_cat (l1, l1n, &a, "  thr=%d", THR_INDEX (thr));
-	}
-      if ((r == 0 || r == 3) && view.has_trid)
-	{
-	  buf_cat (one, onen, &o, " trid=%d", trid);
-	  buf_cat (l1, l1n, &a, "  trid=%d", trid);
-	}
-      if (r == 1 || r == 2)
-	{
-	  buf_cat (one, onen, &o, "%s", M (" disconnected", " 접속 종료"));
-	  buf_cat (l1, l1n, &a, "  %s", M ("disconnected", "접속 종료"));
-	}
-      else if (r == 3)
-	{
-	  TRAN_IDENT was;
-
-	  if (view_identity_was (tran_index, cpid, &was) == 0)
-	    {
-	      buf_cat (one, onen, &o, M (" user was %s", " 이전 사용자 %s"), was.user);
-	      buf_cat (l1, l1n, &a, M ("  user was %s", "  이전 사용자 %s"), was.user);
-	    }
-	}
-      buf_cat (one, onen, &o, "]");
-    }
-  nw = chain_of (wq, seen_cs, widx, wtran, wcpid);
-  for (i = 0; i < nw; i++)
-    {
-      int t = wtran[i];
-      char ts[160], h1[64], h2[256];
-
-      snprintf (h1, sizeof (h1), "%s thr=%d", i ? "," : "  {wq:",
-		THR_INDEX (widx[i]));
-      snprintf (h2, sizeof (h2), "%sthr=%d", i ? " -> " : "wq     ",
-		THR_INDEX (widx[i]));
-      if (t >= 0)
-	{
-	  size_t n1 = strlen (h1), n2 = strlen (h2);
-
-	  snprintf (h1 + n1, sizeof (h1) - n1, "(tran %d)", t);
-	  snprintf (h2 + n2, sizeof (h2) - n2, "(tran %d%s)", t,
-		    tran_text (t, wcpid[i], TRAN_TEXT_SHORT, ts, sizeof (ts)));
-	}
-      /* a hop is added whole or not at all; the count still closes the line */
-      if (o + strlen (h1) + TAG_TAIL_RESERVE >= onen
-	  || b + strlen (h2) + TAG_TAIL_RESERVE >= l2n)
-	{
-	  buf_cat (one, onen, &o, ",..");
-	  buf_cat (l2, l2n, &b, " -> ..");
-	  break;
-	}
-      buf_cat (one, onen, &o, "%s", h1);
-      buf_cat (l2, l2n, &b, "%s", h2);
-    }
-  if (nw > 0)
-    {
-      chain_count (nw, waitw, seen_cs >= 0, cnt, sizeof (cnt));
-      buf_cat (one, onen, &o, " %s}", cnt);
-      buf_cat (l2, l2n, &b, "  %s", cnt);
-    }
+  owner_chain (&t, wq, seen_cs, waitw);
 }
 
 /* printed width of a string: ANSI escape sequences do not count */
@@ -394,23 +432,13 @@ row_owner (const CS_ROW * r)
   return cs_held (r->rwlock, r->owner) ? r->owner : 0;
 }
 
-/* every field of one CS as a vertical record: SHOW's 12 columns, re-enter,
- * owner identity and the whole writer wait chain */
-void
-print_detail_row (int i, const CS_ROW * r)
+/* owner tran, client and thread lines of a vertical record */
+static void
+detail_owner (int32_t tran, int thr)
 {
   TRAN_IDENT id;
   int32_t trid = 0;
-  char sb[32], ts[160];
-  int thr = view_slot_of_tid (row_owner (r));
-  int32_t tran = row_tran (r);
-  int widx[THR_WAITERS_MAX], wtran[THR_WAITERS_MAX], wcpid[THR_WAITERS_MAX], nw, k, seen_cs;
-  char cnt[48];
 
-  printf ("%s*************************** %d. %s ***************************%s\n",
-	  clr (CLR_HEAD), i, r->name, clr (CLR_OFF));
-  printf ("state            : %-16s waitR/waitW : %u / %u\n",
-	  state_str (r->rwlock, sb, sizeof (sb)), r->wr, r->ww);
   if (tran >= 1 && view_identity (tran, &id, &trid) == 0)
     {
       printf ("owner tran       : %d", tran);
@@ -444,6 +472,15 @@ print_detail_row (int i, const CS_ROW * r)
     {
       printf ("owner thread     : %d\n", THR_INDEX (thr));
     }
+}
+
+/* the waiting writers lines of a vertical record */
+static void
+detail_chain (int i, const CS_ROW * r)
+{
+  char ts[160], cnt[48];
+  int widx[THR_WAITERS_MAX], wtran[THR_WAITERS_MAX], wcpid[THR_WAITERS_MAX], nw, k, seen_cs;
+
   seen_cs = r->wq == 0 && view.st.seen_wq[i] != 0 ? i : -1;	/* as the row */
   nw = chain_of (r->wq, seen_cs, widx, wtran, wcpid);
   if (nw > 0)
@@ -467,6 +504,23 @@ print_detail_row (int i, const CS_ROW * r)
     {
       printf ("waiting writers  : %u (chain not readable)\n", r->ww);
     }
+}
+
+/* every field of one CS as a vertical record: SHOW's 12 columns, re-enter,
+ * owner identity and the whole writer wait chain */
+void
+print_detail_row (int i, const CS_ROW * r)
+{
+  char sb[32];
+  int thr = view_slot_of_tid (row_owner (r));
+  int32_t tran = row_tran (r);
+
+  printf ("%s*************************** %d. %s ***************************%s\n",
+	  clr (CLR_HEAD), i, r->name, clr (CLR_OFF));
+  printf ("state            : %-16s waitR/waitW : %u / %u\n",
+	  state_str (r->rwlock, sb, sizeof (sb)), r->wr, r->ww);
+  detail_owner (tran, thr);
+  detail_chain (i, r);
   if (r->has_stats)
     {
       printf ("nenter / nwait   : %u / %u      reenter : %u\n", r->nenter,
@@ -565,49 +619,65 @@ print_snapshot (const CS_LAYOUT * lo, const CS_ROW * rows)
     }
 }
 
+/* the occupancy bar: one '#' per 10% */
+static void
+occ_bar (char *bar, double occ_pct)
+{
+  int fill = (int) (occ_pct / 10.0 + 0.5), b;
+
+  for (b = 0; b < 10; b++)
+    {
+      bar[b] = b < fill ? '#' : '.';
+    }
+  bar[10] = '\0';
+}
+
+static const char *
+occ_bar_color (double occ_pct)
+{
+  return occ_pct >= 80 ? clr (CLR_BAR_HIGH)
+    : occ_pct >= 50 ? clr (CLR_BAR_MID) : clr (CLR_BAR_LOW);
+}
+
+/* the text of a live row, before its owner block */
+static void
+live_row_text (char *row, size_t n, int i, const CS_ROW * c, const CS_RATES * rt)
+{
+  double de = rt->enter_s, dw = rt->wait_s, occ_pct = rt->occ_pct;
+  char bar[12], sb[32];
+  int waiting = view.st.wai[i] > 0 || dw > 0.0;
+  int idle = !waiting && view.st.occ[i] == 0 && de == 0.0 && c->rwlock == 0;
+  const char *barc = occ_bar_color (occ_pct);
+
+  occ_bar (bar, occ_pct);
+  snprintf (row, n,
+	    "%s%2d  %-24s %5.1f %s%s%s %6.1f %9.1f %9.1f %5u %5u  %s%s%s%s%s",
+	    idle ? clr (CLR_MUTED) : "", i, c->name, occ_pct, barc, bar,
+	    idle ? clr (CLR_MUTED) : clr (CLR_OFF),
+	    rt->wait_pct, de, dw, c->wr, c->ww,
+	    c->rwlock < 0 ? clr (CLR_WRITER) : "",
+	    state_str (c->rwlock, sb, sizeof (sb)),
+	    waiting ? clr (CLR_WAIT) : "", waiting ? "  <-- WAIT" : "",
+	    (idle || waiting || c->rwlock < 0) ? clr (CLR_OFF) : "");
+}
+
 void
 live_print_row (int i, double dt)
 {
   const CS_ROW *c = &view.rows[i], *p = &view.prev[i];
   CS_RATES rt;
-  double de, dw, occ_pct;
-  int fill, b;
   int held = cs_held (c->rwlock, c->owner);
   int tg = held ? c->tran : view.st.seen_tran[i];
   int tg_cpid = held ? -1 : view.st.seen_cpid[i];
   uint64_t owner = held ? c->owner : view.st.seen_owner[i];
   uint64_t wq = c->wq;
   int seen_cs = c->wq == 0 && view.st.seen_wq[i] != 0 ? i : -1;
-  char bar[12], sb[32], row[320];
+  char row[320];
   char one[TAG_LEN], l1[TAG_LEN], l2[TAG_LEN];
 
   cs_rates (c, p, view.st.occ[i], view.st.wai[i], view.st.samples, dt,
 	    cs_frame_rebased (view.rows, view.prev, view.count), &rt);
-  de = rt.enter_s;
-  dw = rt.wait_s;
-  occ_pct = rt.occ_pct;
-  fill = (int) (occ_pct / 10.0 + 0.5);
-  for (b = 0; b < 10; b++)
-    {
-      bar[b] = b < fill ? '#' : '.';
-    }
-  bar[10] = '\0';
-  {
-    int waiting = view.st.wai[i] > 0 || dw > 0.0;
-    int idle = !waiting && view.st.occ[i] == 0 && de == 0.0 && c->rwlock == 0;
-    const char *barc = occ_pct >= 80 ? clr (CLR_BAR_HIGH)
-      : occ_pct >= 50 ? clr (CLR_BAR_MID) : clr (CLR_BAR_LOW);
-
-    snprintf (row, sizeof (row),
-	      "%s%2d  %-24s %5.1f %s%s%s %6.1f %9.1f %9.1f %5u %5u  %s%s%s%s%s",
-	      idle ? clr (CLR_MUTED) : "", i, c->name, occ_pct, barc, bar,
-	      idle ? clr (CLR_MUTED) : clr (CLR_OFF),
-	      rt.wait_pct, de, dw, c->wr, c->ww,
-	      c->rwlock < 0 ? clr (CLR_WRITER) : "",
-	      state_str (c->rwlock, sb, sizeof (sb)),
-	      waiting ? clr (CLR_WAIT) : "", waiting ? "  <-- WAIT" : "",
-	      (idle || waiting || c->rwlock < 0) ? clr (CLR_OFF) : "");
-  }
+  live_row_text (row, sizeof (row), i, c, &rt);
   owner_block (tg, tg_cpid, owner, wq, seen_cs, c->ww, one, sizeof (one), l1, sizeof (l1),
 	       l2, sizeof (l2));
   print_row_tagged (row, one, l1, l2);

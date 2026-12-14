@@ -250,6 +250,59 @@ run_close_window (LIVE_RUN * r, double now)
   return 0;
 }
 
+/* [r]: start or stop a record (not with --record, nor the table alone) */
+static void
+run_key_r (LIVE_RUN * r)
+{
+  if (r->record == NULL && r->sampled)
+    {
+      r->rec_fail = live_record_toggle (r->h, r->recname, sizeof (r->recname)) != 0;
+      if (r->have_frame && r->screen)
+	{
+	  /* the [REC] mark and footer change now, not next window */
+	  live_footer_text (r->footer, sizeof (r->footer), r->record,
+			    r->recname, r->rec_fail);
+	  replay_frame_out (r->h, r->screen, r->json, r->trans);
+	}
+    }
+  else if (!r->sampled && !r->said_r)
+    {
+      r->said_r = 1;
+      warn ("[r] records the sampled live view: run -i without --trans",
+	    "[r] 은 샘플링 라이브 화면을 기록합니다: --trans 없이 -i 로 실행");
+    }
+}
+
+/* one key of the live run; 1 on [q] */
+static int
+run_key (LIVE_RUN * r, int key)
+{
+  if (key == 'r')
+    {
+      run_key_r (r);
+    }
+  else if (key == 'l')
+    {
+      /* language toggle: the full screen redraws the last frame;
+       * scrolling output takes it from the next window */
+      use_ko = ko_ok && !use_ko;
+      live_footer_text (r->footer, sizeof (r->footer), r->record, r->recname, 0);
+      if (r->have_frame && r->screen)
+	{
+	  replay_frame_out (r->h, r->screen, r->json, r->trans);
+	}
+    }
+  else if (key == KEY_RESIZE && r->have_frame && r->screen)
+    {
+      replay_frame_out (r->h, r->screen, r->json, r->trans);
+    }
+  else if (key == 'q')
+    {
+      return 1;			/* same as Ctrl-C: completed windows stay recorded */
+    }
+  return 0;
+}
+
 /* the keys of one tick, waiting at most until tick_end (typing never raises
  * the sampling rate); 1 on [q] */
 static int
@@ -272,41 +325,9 @@ run_keys (LIVE_RUN * r, double tick_end)
 	  r->keys = 0;		/* stdin is gone: keep sampling, stop reading */
 	  return 0;
 	}
-      if (key == 'r' && r->record == NULL && r->sampled)
+      if (run_key (r, key))
 	{
-	  r->rec_fail = live_record_toggle (r->h, r->recname, sizeof (r->recname)) != 0;
-	  if (r->have_frame && r->screen)
-	    {
-	      /* the [REC] mark and footer change now, not next window */
-	      live_footer_text (r->footer, sizeof (r->footer), r->record,
-				r->recname, r->rec_fail);
-	      replay_frame_out (r->h, r->screen, r->json, r->trans);
-	    }
-	}
-      else if (key == 'r' && !r->sampled && !r->said_r)
-	{
-	  r->said_r = 1;
-	  warn ("[r] records the sampled live view: run -i without --trans",
-		"[r] 은 샘플링 라이브 화면을 기록합니다: --trans 없이 -i 로 실행");
-	}
-      else if (key == 'l')
-	{
-	  /* language toggle: the full screen redraws the last frame;
-	   * scrolling output takes it from the next window */
-	  use_ko = ko_ok && !use_ko;
-	  live_footer_text (r->footer, sizeof (r->footer), r->record, r->recname, 0);
-	  if (r->have_frame && r->screen)
-	    {
-	      replay_frame_out (r->h, r->screen, r->json, r->trans);
-	    }
-	}
-      else if (key == KEY_RESIZE && r->have_frame && r->screen)
-	{
-	  replay_frame_out (r->h, r->screen, r->json, r->trans);
-	}
-      else if (key == 'q')
-	{
-	  return 1;		/* same as Ctrl-C: completed windows stay recorded */
+	  return 1;
 	}
     }
 }
@@ -339,36 +360,76 @@ run_finish (LIVE_RUN * r)
   live_win_free (r->w);
 }
 
+/* the run's state before its first window */
+static void
+run_init (LIVE_RUN * r, uint64_t cs_base, const VIEW_HDR * h, int json,
+	  int trans, const char *record, int table_only)
+{
+  memset (r, 0, sizeof (*r));
+  r->h = h;
+  r->lo = &h->lo;
+  r->cs_base = cs_base;
+  r->json = json;
+  r->trans = trans;
+  r->record = record;
+  r->sampled = !table_only;	/* the table alone needs no sampling */
+  if (table_only)
+    {
+      char state;
+
+      (void) proc_state_start (h->pid, &state, &r->start);	/* the process attached to */
+    }
+  r->screen = !json && !trans && isatty (STDOUT_FILENO);
+  r->period = 1.0 / h->hz;
+  r->interval = h->interval;
+  /* the seed of the reading draws: any value will do, so one of this run */
+  r->w = live_win_new (r->lo->count, r->lo->stride, h->hz,
+		       (unsigned) getpid () ^ (unsigned) (uint64_t) (mono_s () * 1e6));
+  r->w->cs_base = cs_base;	/* the sampler checks queue heads against it */
+  r->w->no_disk = !r->sampled;
+  live_win_reset (r->w, r->lo->count);
+}
+
+/* ticks until a stop, [q] or a failed window; 1 on the failure */
+static int
+run_loop (LIVE_RUN * r)
+{
+  while (!term_stop_requested ())
+    {
+      double tick_end = r->sampled ? mono_s () + r->period : r->t_prev + r->interval, now;
+
+      if (r->sampled)
+	{
+	  run_sample (r);
+	}
+      now = mono_s ();
+      if (now - r->t_prev >= r->interval && run_close_window (r, now) != 0)
+	{
+	  return 1;
+	}
+      if (r->keys)
+	{
+	  if (run_keys (r, tick_end))
+	    {
+	      break;
+	    }
+	}
+      else
+	{
+	  sleep_until (tick_end);
+	}
+    }
+  return 0;
+}
+
 int
 live_mode (uint64_t cs_base, const VIEW_HDR * h, int json, int trans,
 	   const char *record, int table_only)
 {
   LIVE_RUN r;
-  int rc = 0;
+  int rc;
 
-  memset (&r, 0, sizeof (r));
-  r.h = h;
-  r.lo = &h->lo;
-  r.cs_base = cs_base;
-  r.json = json;
-  r.trans = trans;
-  r.record = record;
-  r.sampled = !table_only;	/* the table alone needs no sampling */
-  if (table_only)
-    {
-      char state;
-
-      (void) proc_state_start (h->pid, &state, &r.start);	/* the process attached to */
-    }
-  r.screen = !json && !trans && isatty (STDOUT_FILENO);
-  r.period = 1.0 / h->hz;
-  r.interval = h->interval;
-  /* the seed of the reading draws: any value will do, so one of this run */
-  r.w = live_win_new (r.lo->count, r.lo->stride, h->hz,
-		      (unsigned) getpid () ^ (unsigned) (uint64_t) (mono_s () * 1e6));
-  r.w->cs_base = cs_base;	/* the sampler checks queue heads against it */
-  r.w->no_disk = !r.sampled;
-  live_win_reset (r.w, r.lo->count);
+  run_init (&r, cs_base, h, json, trans, record, table_only);
   run_start (&r);
   if (trans)
     {
@@ -379,32 +440,7 @@ live_mode (uint64_t cs_base, const VIEW_HDR * h, int json, int trans,
 	  trans_window_out (h->pid, h->db, r.lo, json);
 	}
     }
-  while (rc == 0 && !term_stop_requested ())
-    {
-      double tick_end = r.sampled ? mono_s () + r.period : r.t_prev + r.interval, now;
-
-      if (r.sampled)
-	{
-	  run_sample (&r);
-	}
-      now = mono_s ();
-      if (now - r.t_prev >= r.interval && run_close_window (&r, now) != 0)
-	{
-	  rc = 1;
-	  break;
-	}
-      if (r.keys)
-	{
-	  if (run_keys (&r, tick_end))
-	    {
-	      break;
-	    }
-	}
-      else
-	{
-	  sleep_until (tick_end);
-	}
-    }
+  rc = run_loop (&r);
   if (rc == 0 && r.screen && r.keys && r.have_frame)
     {
       /* q or Ctrl-C: the last window stays on the main screen */

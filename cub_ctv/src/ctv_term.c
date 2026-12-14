@@ -193,17 +193,13 @@ term_stop_requested (void)
   return live_stop != 0;
 }
 
-/* one key within 'wait' seconds (< 0: block): a byte, or one of the
- * KEY_* codes above; 0 on timeout or a stop */
-int
-key_read (double wait)
+/* the wait of key_read: -1 when a byte is ready, else its result */
+static int
+key_wait (double wait)
 {
   fd_set fds;
-  struct timeval tv;
   struct timespec ts, *tsp = NULL;
   sigset_t block, orig;
-  unsigned char c[8];
-  ssize_t n;
   int rc;
 
   FD_ZERO (&fds);
@@ -248,36 +244,38 @@ key_read (double wait)
     {
       return 0;			/* timeout: the caller's next step */
     }
-  /* one byte per call so a burst of keys is not swallowed; an arrow is
-   * ESC [ C/D, read in two more non-blocking bytes */
-  n = read (STDIN_FILENO, c, 1);
-  if (n < 0 && (errno == EINTR || errno == EAGAIN))
+  return -1;
+}
+
+/* after an ESC: arrow = ESC [ C/D; the rest may arrive a moment later */
+static int
+key_arrow (unsigned char *c)
+{
+  fd_set fds;
+  struct timeval tv;
+  int n;
+
+  for (n = 1; n < 3; n++)
     {
-      return KEY_IGNORED;	/* no byte after all: not a timeout */
-    }
-  if (n <= 0)
-    {
-      return KEY_EOF;
-    }
-  if (c[0] == 0x1b)
-    {
-      /* arrow = ESC [ C/D; the rest may arrive a moment later */
-      for (n = 1; n < 3; n++)
+      FD_ZERO (&fds);
+      FD_SET (STDIN_FILENO, &fds);
+      tv.tv_sec = 0;
+      tv.tv_usec = 50000;
+      if (select (STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0
+	  || read (STDIN_FILENO, c + n, 1) != 1)
 	{
-	  FD_ZERO (&fds);
-	  FD_SET (STDIN_FILENO, &fds);
-	  tv.tv_sec = 0;
-	  tv.tv_usec = 50000;
-	  if (select (STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0
-	      || read (STDIN_FILENO, c + n, 1) != 1)
-	    {
-	      return KEY_IGNORED;	/* a lone Esc */
-	    }
+	  return KEY_IGNORED;	/* a lone Esc */
 	}
-      return c[1] == '[' ? (c[2] == 'C' ? KEY_FWD : c[2] == 'D' ? KEY_BACK
-			    : KEY_IGNORED) : KEY_IGNORED;
     }
-  switch (c[0])
+  return c[1] == '[' ? (c[2] == 'C' ? KEY_FWD : c[2] == 'D' ? KEY_BACK
+			: KEY_IGNORED) : KEY_IGNORED;
+}
+
+/* a plain byte as a key */
+static int
+key_of_byte (unsigned char c)
+{
+  switch (c)
     {
     case ',':
     case '<':
@@ -293,8 +291,39 @@ key_read (double wait)
       return '-';
     default:
       /* a control byte (NUL, Ctrl-A ..) is no command */
-      return c[0] < 0x20 || c[0] == 0x7f ? KEY_IGNORED : c[0];
+      return c < 0x20 || c == 0x7f ? KEY_IGNORED : c;
     }
+}
+
+/* one key within 'wait' seconds (< 0: block): a byte, or one of the
+ * KEY_* codes above; 0 on timeout or a stop */
+int
+key_read (double wait)
+{
+  unsigned char c[8];
+  ssize_t n;
+  int rc = key_wait (wait);
+
+  if (rc >= 0)
+    {
+      return rc;
+    }
+  /* one byte per call so a burst of keys is not swallowed; an arrow is
+   * ESC [ C/D, read in two more non-blocking bytes */
+  n = read (STDIN_FILENO, c, 1);
+  if (n < 0 && (errno == EINTR || errno == EAGAIN))
+    {
+      return KEY_IGNORED;	/* no byte after all: not a timeout */
+    }
+  if (n <= 0)
+    {
+      return KEY_EOF;
+    }
+  if (c[0] == 0x1b)
+    {
+      return key_arrow (c);
+    }
+  return key_of_byte (c[0]);
 }
 
 /* a handler that no other handler of this file cuts into */

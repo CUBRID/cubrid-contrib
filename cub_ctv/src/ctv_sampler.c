@@ -109,6 +109,90 @@ live_win_reset (LIVE_WIN * w, int count)
     }
 }
 
+/* the (slot k, CS cs) entry of the window, taken (with the thread's name)
+ * when new; NULL when the table is full */
+static OS_THR *
+os_entry (LIVE_WIN * w, int k, int cs, int tid)
+{
+  OS_THR *o;
+  int j;
+
+  for (j = 0; j < w->nos; j++)
+    {
+      if (w->os[j].slot == k && w->os[j].cs == cs)
+	{
+	  return &w->os[j];
+	}
+    }
+  if (w->nos >= OS_MAX)
+    {
+      return NULL;
+    }
+  o = &w->os[w->nos++];
+  memset (o, 0, sizeof (*o));
+  o->slot = k;
+  o->cs = cs;
+  o->tid = tid;
+  (void) os_task_comm (target_pid, tid, o->comm, sizeof (o->comm));
+  return o;
+}
+
+/* the procfs reading of slot k in this window, taken when new; NULL when
+ * the table is full */
+static OS_RD *
+os_reading (LIVE_WIN * w, int k)
+{
+  OS_RD *rd;
+  int j;
+
+  for (j = 0; j < w->nrd; j++)
+    {
+      if (w->rd[j].slot == k)
+	{
+	  return &w->rd[j];
+	}
+    }
+  if (w->nrd >= OS_RD_MAX)
+    {
+      return NULL;
+    }
+  rd = &w->rd[w->nrd++];
+  memset (rd, 0, sizeof (*rd));
+  rd->slot = k;
+  rd->seq = -1;
+  return rd;
+}
+
+/* count the reading rd on the entry o */
+static void
+os_count (OS_THR * o, const OS_RD * rd)
+{
+  double ms;
+
+  if (o->samples == 0)
+    {
+      o->ticks0 = rd->ticks;
+      o->t_first = rd->t;
+    }
+  o->t_last = rd->t;
+  o->ticks1 = rd->ticks;
+  ms = (rd->t - o->t_first) * 1000.0 + 0.5;
+  o->span_ms = ms < INT_MAX ? (int) ms : INT_MAX;	/* the tool stopped 24.8 days */
+  o->samples++;
+  if (rd->st == 'R')
+    {
+      o->run++;
+    }
+  else if (rd->st == 'D')
+    {
+      o->dsk++;
+    }
+  else
+    {
+      o->oth++;
+    }
+}
+
 /* the thread in slot k (thread id owner) holds CS cs in this sample: if the
  * sample is the one drawn in its block, procfs is read once for the thread
  * and the state counted on the (thread, CS) entry, so a CS's figures never
@@ -119,35 +203,19 @@ live_win_reset (LIVE_WIN * w, int count)
 static void
 os_sample (LIVE_WIN * w, const CS_LAYOUT * lo, int k, int cs, uint64_t owner)
 {
-  OS_THR *o = NULL;
-  OS_RD *rd = NULL;
+  OS_THR *o;
+  OS_RD *rd;
   uint64_t now;
-  int j, tid = thr_tid_of (k);
+  int tid = thr_tid_of (k);
 
   if (tid <= 0)
     {
       return;
     }
-  for (j = 0; j < w->nos; j++)
-    {
-      if (w->os[j].slot == k && w->os[j].cs == cs)
-	{
-	  o = &w->os[j];
-	  break;
-	}
-    }
+  o = os_entry (w, k, cs, tid);
   if (o == NULL)
     {
-      if (w->nos >= OS_MAX)
-	{
-	  return;
-	}
-      o = &w->os[w->nos++];
-      memset (o, 0, sizeof (*o));
-      o->slot = k;
-      o->cs = cs;
-      o->tid = tid;
-      (void) os_task_comm (target_pid, tid, o->comm, sizeof (o->comm));
+      return;
     }
   if (o->tid != tid)
     {
@@ -162,24 +230,10 @@ os_sample (LIVE_WIN * w, const CS_LAYOUT * lo, int k, int cs, uint64_t owner)
     {
       return;			/* the entry keeps the name */
     }
-  for (j = 0; j < w->nrd; j++)
-    {
-      if (w->rd[j].slot == k)
-	{
-	  rd = &w->rd[j];
-	  break;
-	}
-    }
+  rd = os_reading (w, k);
   if (rd == NULL)
     {
-      if (w->nrd >= OS_RD_MAX)
-	{
-	  return;
-	}
-      rd = &w->rd[w->nrd++];
-      memset (rd, 0, sizeof (*rd));
-      rd->slot = k;
-      rd->seq = -1;
+      return;
     }
   /* read once a sample for the thread: every CS it holds in this sample
    * shares the reading, or (a failing read) none of them counts */
@@ -197,31 +251,7 @@ os_sample (LIVE_WIN * w, const CS_LAYOUT * lo, int k, int cs, uint64_t owner)
     {
       return;
     }
-  if (o->samples == 0)
-    {
-      o->ticks0 = rd->ticks;
-      o->t_first = rd->t;
-    }
-  o->t_last = rd->t;
-  o->ticks1 = rd->ticks;
-  {
-    double ms = (rd->t - o->t_first) * 1000.0 + 0.5;
-
-    o->span_ms = ms < INT_MAX ? (int) ms : INT_MAX;	/* the tool stopped 24.8 days */
-  }
-  o->samples++;
-  if (rd->st == 'R')
-    {
-      o->run++;
-    }
-  else if (rd->st == 'D')
-    {
-      o->dsk++;
-    }
-  else
-    {
-      o->oth++;
-    }
+  os_count (o, rd);
 }
 
 /* client pid of a tran's slot, read at most every OS_SAMPLE_MIN_S: a slot
@@ -328,27 +358,178 @@ act_add (LIVE_WIN * w, int cs, int kind, int tran, int thr, int cpid)
 static int verify_regen[MAX_CS];	/* the next lookup of CS i follows a table rebuild */
 #endif
 
+/* the thread tables were rebuilt: an owner not found before may be known
+ * now, and a thread id used again may be in another slot */
+static void
+live_gen_check (LIVE_WIN * w, const CS_LAYOUT * lo)
+{
+  int i;
+
+  if (w->own_gen == thr_cache_gen ())
+    {
+      return;
+    }
+  w->own_gen = thr_cache_gen ();
+#ifdef CTV_VERIFY
+  fprintf (stderr, "VERIFY thr-gen %.3f gen=%u\n", mono_s (), w->own_gen);
+#endif
+  for (i = 0; i < lo->count; i++)
+    {
+      w->own_last[i] = 0;
+#ifdef CTV_VERIFY
+      verify_regen[i] = 1;
+#endif
+    }
+}
+
+/* slot of CS i's owner, looked up once per distinct owner tid; -1 when not
+ * known (a torn sample may still read owner 0) */
+static int
+live_owner_slot (LIVE_WIN * w, int i, uint64_t owner)
+{
+  if (owner == 0)
+    {
+      return -1;
+    }
+  if (owner != w->own_last[i])
+    {
+#ifdef CTV_VERIFY
+      int was = w->own_slot[i];
+      uint64_t was_owner = w->own_last[i];
+#endif
+      w->own_last[i] = owner;
+      w->own_slot[i] = thr_index_of_tid_mem (owner);
+      if (w->own_slot[i] >= 0 && !thr_slot_is (w->own_slot[i], owner))
+	{
+	  w->own_slot[i] = -1;	/* a pthread id given again: not known until the rebuild */
+	}
+#ifdef CTV_VERIFY
+      if (verify_regen[i] && was_owner == 0)
+	{
+	  /* looked up again because the tables were rebuilt */
+	  fprintf (stderr, "VERIFY owner %.3f cs=%d owner=%llx slot %d->%d (tables rebuilt)\n",
+		   mono_s (), i, (unsigned long long) owner, was, w->own_slot[i]);
+	}
+      else if (w->own_slot[i] < 0)
+	{
+	  fprintf (stderr, "VERIFY owner %.3f cs=%d owner=%llx slot unknown\n", mono_s (), i,
+		   (unsigned long long) owner);
+	}
+      verify_regen[i] = 0;
+#endif
+    }
+  return w->own_slot[i];
+}
+
+/* CS i is held by tran (owner): the window's holder, its activity and the
+ * holder thread's OS state */
+static void
+live_held (LIVE_WIN * w, const CS_LAYOUT * lo, int i, int32_t tran, uint64_t owner)
+{
+  int k, cpid = client_pid (tran);
+
+  /* prefer a client tran (>=1) over the system tran (0) */
+  if (tran >= 1 || (tran == 0 && w->st.seen_tran[i] < 0))
+    {
+      w->st.seen_tran[i] = tran;
+      w->st.seen_cpid[i] = cpid;
+      w->st.seen_owner[i] = owner;
+    }
+  k = live_owner_slot (w, i, owner);
+  act_add (w, i, ACT_HELD, tran, k, cpid);
+  if (k >= 0)
+    {
+      os_sample (w, lo, k, i, owner);
+    }
+}
+
+/* walk CS i's queue from head (head2 behind it) into ch_*; field = the CS
+ * field head came from, checked when the head is new */
+static void
+live_walk_queue (LIVE_WIN * w, const CS_LAYOUT * lo, int i, uint64_t head,
+		 uint64_t head2, int field, int fresh)
+{
+  int q;
+  /* a new head is checked against the CS field it came from */
+  uint64_t at = w->cs_base + (uint64_t) i * (uint64_t) lo->stride
+    + (uint64_t) field;
+
+  w->ch_n[i] = thr_waiters_mem2 (head, head2,
+				 w->ch_slot[i], w->ch_tran[i],
+				 THR_WAITERS_MAX, fresh ? at : 0);
+  /* a queue is served from its head only: a head served while the walk ran
+   * may wait on another CS by now - the chain is kept only if the heads are
+   * still the ones walked from */
+  if (w->ch_n[i] > 0)
+    {
+      uint64_t now1, now2;
+
+      if (cs_queues_now (w->cs_base, lo, i, &now1, &now2) != 0
+	  || now1 != head || now2 != head2)
+	{
+	  w->ch_n[i] = 0;
+	}
+    }
+  for (q = 0; q < w->ch_n[i]; q++)
+    {
+      w->ch_cpid[i][q] = client_pid (w->ch_tran[i][q]);
+    }
+  /* a head not walked (throttled, or no hop accepted) is retried at the
+   * next chance */
+  w->wq_last[i] = w->ch_n[i] > 0 ? head : 0;
+  if ((w->st.seen_wq[i] == 0 || w->st.seen_wq[i] == head) && w->ch_n[i] > 0)
+    {
+      /* the window's first queue, kept for display */
+      w->st.seen_wq[i] = head;
+      w->st.seen_n[i] = w->ch_n[i];
+      memcpy (w->st.seen_slot[i], w->ch_slot[i],
+	      (size_t) w->ch_n[i] * sizeof (int));
+      memcpy (w->st.seen_tran_of[i], w->ch_tran[i],
+	      (size_t) w->ch_n[i] * sizeof (int));
+      memcpy (w->st.seen_cpid_of[i], w->ch_cpid[i],
+	      (size_t) w->ch_n[i] * sizeof (int));
+    }
+}
+
+/* CS i has waiters: count them, and charge the queue of its current head */
+static void
+live_waiters (LIVE_WIN * w, const CS_LAYOUT * lo, int i)
+{
+  uint64_t head2;
+  int field;
+  uint64_t head = cs_wait_queues (w->blob, lo, i, &head2, &field);
+  int q, fresh;
+  double t;
+
+  w->st.wai[i]++;
+  if (head == 0)
+    {
+      w->wq_last[i] = 0;	/* a later head is resolved afresh */
+      return;
+    }
+  /* the queue (slots and the trans they wait for, read now - a served worker
+   * takes other work): a new head at most 20 times a second per CS, the
+   * same head again every CHAIN_REWALK_S (a stall's tail grows) */
+  fresh = head != w->wq_last[i];
+  t = mono_s ();
+  if (every (&w->ch_walked[i], t, fresh ? OS_SAMPLE_MIN_S : CHAIN_REWALK_S))
+    {
+      live_walk_queue (w, lo, i, head, head2, field, fresh);
+    }
+  /* only the chain of the current head is charged */
+  for (q = 0; head == w->wq_last[i] && q < w->ch_n[i]; q++)
+    {
+      act_add (w, i, ACT_WAIT, w->ch_tran[i][q], w->ch_slot[i][q],
+	       w->ch_cpid[i][q]);
+    }
+}
+
 void
 live_accumulate (LIVE_WIN * w, const CS_LAYOUT * lo)
 {
   int i;
 
-  if (w->own_gen != thr_cache_gen ())
-    {
-      /* the thread tables were rebuilt: an owner not found before may be
-       * known now, and a thread id used again may be in another slot */
-      w->own_gen = thr_cache_gen ();
-#ifdef CTV_VERIFY
-      fprintf (stderr, "VERIFY thr-gen %.3f gen=%u\n", mono_s (), w->own_gen);
-#endif
-      for (i = 0; i < lo->count; i++)
-	{
-	  w->own_last[i] = 0;
-#ifdef CTV_VERIFY
-	  verify_regen[i] = 1;
-#endif
-	}
-    }
+  live_gen_check (w, lo);
   os_block_step (w);
   for (i = 0; i < lo->count; i++)
     {
@@ -372,130 +553,13 @@ live_accumulate (LIVE_WIN * w, const CS_LAYOUT * lo)
 	{
 	  tran = 0;
 	}
-      /* prefer a client tran (>=1) over the system tran (0) */
       if (held)
 	{
-	  int k, cpid = client_pid (tran);
-
-	  if (tran >= 1 || (tran == 0 && w->st.seen_tran[i] < 0))
-	    {
-	      w->st.seen_tran[i] = tran;
-	      w->st.seen_cpid[i] = cpid;
-	      w->st.seen_owner[i] = owner;
-	    }
-
-	  /* the owner's slot is looked up once per distinct owner tid; a torn
-	   * sample may still read owner 0 */
-	  if (owner == 0)
-	    {
-	      k = -1;
-	    }
-	  else
-	    {
-	      if (owner != w->own_last[i])
-		{
-#ifdef CTV_VERIFY
-		  int was = w->own_slot[i];
-		  uint64_t was_owner = w->own_last[i];
-#endif
-		  w->own_last[i] = owner;
-		  w->own_slot[i] = thr_index_of_tid_mem (owner);
-		  if (w->own_slot[i] >= 0 && !thr_slot_is (w->own_slot[i], owner))
-		    {
-		      w->own_slot[i] = -1;	/* a pthread id given again: not known until the rebuild */
-		    }
-#ifdef CTV_VERIFY
-		  if (verify_regen[i] && was_owner == 0)
-		    {
-		      /* looked up again because the tables were rebuilt */
-		      fprintf (stderr, "VERIFY owner %.3f cs=%d owner=%llx slot %d->%d (tables rebuilt)\n",
-			       mono_s (), i, (unsigned long long) owner, was, w->own_slot[i]);
-		    }
-		  else if (w->own_slot[i] < 0)
-		    {
-		      fprintf (stderr, "VERIFY owner %.3f cs=%d owner=%llx slot unknown\n", mono_s (), i,
-			       (unsigned long long) owner);
-		    }
-		  verify_regen[i] = 0;
-#endif
-		}
-	      k = w->own_slot[i];
-	    }
-	  act_add (w, i, ACT_HELD, tran, k, cpid);
-	  if (k >= 0)
-	    {
-	      os_sample (w, lo, k, i, owner);
-	    }
+	  live_held (w, lo, i, tran, owner);
 	}
       if (wr != 0 || ww != 0)
 	{
-	  uint64_t head2;
-	  int field;
-	  uint64_t head = cs_wait_queues (w->blob, lo, i, &head2, &field);
-
-	  w->st.wai[i]++;
-	  /* the queue (slots and the trans they wait for, read now - a served
-	   * worker takes other work): a new head at most 20 times a second per
-	   * CS, the same head again every CHAIN_REWALK_S (a stall's tail grows) */
-	  if (head != 0)
-	    {
-	      int q, fresh = head != w->wq_last[i];
-	      double t = mono_s ();
-
-	      if (every (&w->ch_walked[i], t, fresh ? OS_SAMPLE_MIN_S : CHAIN_REWALK_S))
-		{
-		  /* a new head is checked against the CS field it came from */
-		  uint64_t at = w->cs_base + (uint64_t) i * (uint64_t) lo->stride
-		    + (uint64_t) field;
-
-		  w->ch_n[i] = thr_waiters_mem2 (head, head2,
-						 w->ch_slot[i], w->ch_tran[i],
-						 THR_WAITERS_MAX, fresh ? at : 0);
-		  /* a queue is served from its head only: a head served while
-		   * the walk ran may wait on another CS by now, its link into
-		   * that queue - the chain is kept only if the heads are still
-		   * the ones walked from */
-		  if (w->ch_n[i] > 0)
-		    {
-		      uint64_t now1, now2;
-
-		      if (cs_queues_now (w->cs_base, lo, i, &now1, &now2) != 0
-			  || now1 != head || now2 != head2)
-			{
-			  w->ch_n[i] = 0;
-			}
-		    }
-		  for (q = 0; q < w->ch_n[i]; q++)
-		    {
-		      w->ch_cpid[i][q] = client_pid (w->ch_tran[i][q]);
-		    }
-		  /* a head not walked (throttled, or no hop accepted) is
-		   * retried at the next chance */
-		  w->wq_last[i] = w->ch_n[i] > 0 ? head : 0;
-		  if ((w->st.seen_wq[i] == 0 || w->st.seen_wq[i] == head) && w->ch_n[i] > 0)
-		    {
-		      /* the window's first queue, kept for display */
-		      w->st.seen_wq[i] = head;
-		      w->st.seen_n[i] = w->ch_n[i];
-		      memcpy (w->st.seen_slot[i], w->ch_slot[i],
-			      (size_t) w->ch_n[i] * sizeof (int));
-		      memcpy (w->st.seen_tran_of[i], w->ch_tran[i],
-			      (size_t) w->ch_n[i] * sizeof (int));
-		      memcpy (w->st.seen_cpid_of[i], w->ch_cpid[i],
-			      (size_t) w->ch_n[i] * sizeof (int));
-		    }
-		}
-	      /* only the chain of the current head is charged */
-	      for (q = 0; head == w->wq_last[i] && q < w->ch_n[i]; q++)
-		{
-		  act_add (w, i, ACT_WAIT, w->ch_tran[i][q], w->ch_slot[i][q],
-			   w->ch_cpid[i][q]);
-		}
-	    }
-	  else
-	    {
-	      w->wq_last[i] = 0;	/* a later head is resolved afresh */
-	    }
+	  live_waiters (w, lo, i);
 	}
       else
 	{

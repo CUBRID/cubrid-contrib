@@ -79,6 +79,55 @@ json_ident (FILE * f, const TRAN_IDENT * id, int with_info)
   fprintf (f, ",\"cpid\":%d", id->cpid);
 }
 
+/* owner thread, raw fields and owner identity of one CS row */
+static void
+json_row_owner (FILE * f, const CS_ROW * r, int raw)
+{
+  TRAN_IDENT id;
+  int slot = raw ? thr_index_of_tid_mem (r->owner)
+    : view_slot_of_tid (row_owner (r));
+
+  fprintf (f, ",\"thr\":%d", slot >= 0 ? THR_INDEX (slot) : -1);
+  if (!raw && owner_is_system (row_tran (r), slot))
+    {
+      const OS_THR *os = slot >= 0 ? view_os_of (slot) : NULL;
+
+      fprintf (f, ",\"owner\":{\"system\":true,\"comm\":");
+      json_fstr (f, os != NULL ? os->comm : "");
+      fprintf (f, "}");
+    }
+  if (raw)
+    {
+      fprintf (f, ",\"owner_tid\":\"0x%llx\",\"wq_head\":\"0x%llx\","
+	       "\"has_stats\":%d", (unsigned long long) r->owner,
+	       (unsigned long long) r->wq, r->has_stats);
+    }
+  if (row_tran (r) >= 1 && view_identity (row_tran (r), &id, NULL) == 0)
+    {
+      fprintf (f, ",\"owner\":{\"tran\":%d", row_tran (r));
+      json_ident (f, &id, 0);
+      fprintf (f, "}");
+    }
+}
+
+/* the chain as the rows show it: an emptied queue gives the one seen
+ * in the window ("wq_seen"); the raw dump keeps the current queue */
+static void
+json_row_wq (FILE * f, int i, const CS_ROW * r, int raw)
+{
+  int widx[THR_WAITERS_MAX], wt[THR_WAITERS_MAX], nw, k;
+  int seen_cs = !raw && r->wq == 0 && view.st.seen_wq[i] != 0 ? i : -1;
+
+  nw = chain_of (r->wq, seen_cs, widx, wt, NULL);
+  fprintf (f, ",\"wq\":[");
+  for (k = 0; k < nw; k++)
+    {
+      fprintf (f, "%s{\"thr\":%d,\"tran\":%d}", k ? "," : "",
+	       THR_INDEX (widx[k]), wt[k]);
+    }
+  fprintf (f, "]%s", seen_cs >= 0 && nw > 0 ? ",\"wq_seen\":true" : "");
+}
+
 /* CS rows as JSON; raw adds the fields the detail dump keeps (owner thread
  * id, wait-queue head, stats validity) */
 void
@@ -92,54 +141,13 @@ json_cs_rows (FILE * f, const CS_LAYOUT * lo, const CS_ROW * rows,
   for (i = 0; i < lo->count; i++)
     {
       const CS_ROW *r = &rows[i];
-      int widx[THR_WAITERS_MAX], nw, k;
-      TRAN_IDENT id;
 
       fprintf (f, "%s{\"ix\":%d,\"name\":", i ? "," : "", i);
       json_fstr (f, r->name);
       fprintf (f, ",\"rwlock\":%d,\"waitR\":%u,\"waitW\":%u,\"tran\":%d",
 	       r->rwlock, r->wr, r->ww, raw ? r->tran : row_tran (r));
-      {
-	int slot = raw ? thr_index_of_tid_mem (r->owner)
-	  : view_slot_of_tid (row_owner (r));
-
-	fprintf (f, ",\"thr\":%d", slot >= 0 ? THR_INDEX (slot) : -1);
-	if (!raw && owner_is_system (row_tran (r), slot))
-	  {
-	    const OS_THR *os = slot >= 0 ? view_os_of (slot) : NULL;
-
-	    fprintf (f, ",\"owner\":{\"system\":true,\"comm\":");
-	    json_fstr (f, os != NULL ? os->comm : "");
-	    fprintf (f, "}");
-	  }
-      }
-      if (raw)
-	{
-	  fprintf (f, ",\"owner_tid\":\"0x%llx\",\"wq_head\":\"0x%llx\","
-		   "\"has_stats\":%d", (unsigned long long) r->owner,
-		   (unsigned long long) r->wq, r->has_stats);
-	}
-      if (row_tran (r) >= 1 && view_identity (row_tran (r), &id, NULL) == 0)
-	{
-	  fprintf (f, ",\"owner\":{\"tran\":%d", row_tran (r));
-	  json_ident (f, &id, 0);
-	  fprintf (f, "}");
-	}
-      {
-	/* the chain as the rows show it: an emptied queue gives the one seen
-	 * in the window ("wq_seen"); the raw dump keeps the current queue */
-	int wt[THR_WAITERS_MAX];
-	int seen_cs = !raw && r->wq == 0 && view.st.seen_wq[i] != 0 ? i : -1;
-
-	nw = chain_of (r->wq, seen_cs, widx, wt, NULL);
-	fprintf (f, ",\"wq\":[");
-	for (k = 0; k < nw; k++)
-	  {
-	    fprintf (f, "%s{\"thr\":%d,\"tran\":%d}", k ? "," : "",
-		     THR_INDEX (widx[k]), wt[k]);
-	  }
-	fprintf (f, "]%s", seen_cs >= 0 && nw > 0 ? ",\"wq_seen\":true" : "");
-      }
+      json_row_owner (f, r, raw);
+      json_row_wq (f, i, r, raw);
       if (r->has_stats)
 	{
 	  fprintf (f, ",\"nenter\":%u,\"nwait\":%u,\"nreenter\":%u,"

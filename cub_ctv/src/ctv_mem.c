@@ -77,6 +77,73 @@ pread_one (uint64_t addr, char *dst, size_t each, unsigned char *ok)
     }
 }
 
+/* one process_vm_readv batch: the ranges, their indices, where the scan stopped */
+typedef struct
+{
+  struct iovec lv[IOV_MAX], rv[IOV_MAX];
+  size_t idx[IOV_MAX], cnt, scan;
+} GATHER_BATCH;
+
+/* up to IOV_MAX non-zero addresses from index i */
+static void
+gather_fill (GATHER_BATCH * b, const uint64_t * addrs, size_t n, size_t each,
+	     void *buf, size_t i)
+{
+  size_t cnt = 0, scan;
+
+  for (scan = i; scan < n && cnt < IOV_MAX; scan++)
+    {
+      if (addrs[scan] == 0)
+	{
+	  continue;
+	}
+      b->idx[cnt] = scan;
+      b->lv[cnt].iov_base = (char *) buf + scan * each;
+      b->lv[cnt].iov_len = each;
+      b->rv[cnt].iov_base = (void *) (uintptr_t) addrs[scan];
+      b->rv[cnt].iov_len = each;
+      cnt++;
+    }
+  b->cnt = cnt;
+  b->scan = scan;
+}
+
+/* the batch in one process_vm_readv; a range it stops at is read alone.
+ * 1 and *i = where to resume, 0 when process_vm_readv is not available */
+static int
+gather_readv (const GATHER_BATCH * b, const uint64_t * addrs, size_t each,
+	      void *buf, unsigned char *ok, size_t *i)
+{
+  ssize_t got = process_vm_readv (mem_pid, b->lv, b->cnt, b->rv, b->cnt, 0);
+  size_t done, d, k;
+
+#ifdef CTV_VERIFY
+  ctv_verify_reads++;
+  ctv_verify_bytes += b->cnt * each;
+#endif
+
+  if (got < 0 && (errno == ENOSYS || errno == EPERM))
+    {
+      gather_ok = 0;		/* not available here: pread each range */
+      return 0;
+    }
+  done = got > 0 ? (size_t) got / each : 0;
+  for (d = 0; ok != NULL && d < done && d < b->cnt; d++)
+    {
+      ok[b->idx[d]] = 1;
+    }
+  if (done >= b->cnt)
+    {
+      *i = b->scan;
+      return 1;
+    }
+  k = b->idx[done];
+  pread_one (addrs[k], (char *) buf + k * each, each,
+	     ok != NULL ? &ok[k] : NULL);
+  *i = k + 1;
+  return 1;
+}
+
 /* read 'each' bytes at every address into buf[i*each]; address 0 and a
  * range that cannot be read come back zero-filled, and ok[i] (when ok is
  * not NULL) says which ranges were read.  Up to IOV_MAX ranges per
@@ -96,65 +163,24 @@ mem_gather_ok (const uint64_t * addrs, size_t n, size_t each, void *buf,
     }
   while (i < n)
     {
-      struct iovec lv[IOV_MAX], rv[IOV_MAX];
-      size_t idx[IOV_MAX], cnt = 0, scan, k;
+      GATHER_BATCH b;
+      size_t k;
 
-      for (scan = i; scan < n && cnt < IOV_MAX; scan++)
-	{
-	  if (addrs[scan] == 0)
-	    {
-	      continue;
-	    }
-	  idx[cnt] = scan;
-	  lv[cnt].iov_base = (char *) buf + scan * each;
-	  lv[cnt].iov_len = each;
-	  rv[cnt].iov_base = (void *) (uintptr_t) addrs[scan];
-	  rv[cnt].iov_len = each;
-	  cnt++;
-	}
-      if (cnt == 0)
+      gather_fill (&b, addrs, n, each, buf, i);
+      if (b.cnt == 0)
 	{
 	  break;
 	}
-      if (gather_ok)
+      if (gather_ok && gather_readv (&b, addrs, each, buf, ok, &i))
 	{
-	  ssize_t got = process_vm_readv (mem_pid, lv, cnt, rv, cnt, 0);
-
-#ifdef CTV_VERIFY
-	  ctv_verify_reads++;
-	  ctv_verify_bytes += cnt * each;
-#endif
-
-	  if (got < 0 && (errno == ENOSYS || errno == EPERM))
-	    {
-	      gather_ok = 0;	/* not available here: pread each range */
-	    }
-	  else
-	    {
-	      size_t done = got > 0 ? (size_t) got / each : 0, d;
-
-	      for (d = 0; ok != NULL && d < done && d < cnt; d++)
-		{
-		  ok[idx[d]] = 1;
-		}
-	      if (done >= cnt)
-		{
-		  i = scan;
-		  continue;
-		}
-	      k = idx[done];
-	      pread_one (addrs[k], (char *) buf + k * each, each,
-			 ok != NULL ? &ok[k] : NULL);
-	      i = k + 1;
-	      continue;
-	    }
+	  continue;
 	}
-      for (k = 0; k < cnt; k++)
+      for (k = 0; k < b.cnt; k++)
 	{
-	  pread_one (addrs[idx[k]], (char *) buf + idx[k] * each, each,
-		     ok != NULL ? &ok[idx[k]] : NULL);
+	  pread_one (addrs[b.idx[k]], (char *) buf + b.idx[k] * each, each,
+		     ok != NULL ? &ok[b.idx[k]] : NULL);
 	}
-      i = scan;
+      i = b.scan;
     }
   return 0;
 }

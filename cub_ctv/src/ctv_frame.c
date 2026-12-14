@@ -412,23 +412,12 @@ win_stats_clear (WIN_STATS * st)
   st->nact = st->act_dropped = 0;
 }
 
-/* read every answer one screen needs from the server, at one moment */
-void
-view_capture (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w,
-	      double dt)
+/* the window's statistics and each row's start values */
+static void
+capture_window (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w)
 {
-  int i, k;
+  int i;
 
-  tran_geom_refresh ();
-  thr_cache_refresh ();
-  view_stamp_now ();
-  view.seq++;
-  view.hist_n = history_export (view.seq, view.hist_back, view.hist_top);
-  view.hist_known = view.hist_n >= 0;
-  view.hist_n = view.hist_known ? view.hist_n : 0;
-  view.count = lo->count;
-  memcpy (view.rows, rows, (size_t) lo->count * sizeof (CS_ROW));
-  view.dt = dt;
   if (w != NULL)
     {
       view.st = w->st;		/* what the window saw, whole */
@@ -445,8 +434,13 @@ view_capture (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w,
       view.prev[i].nwait = w != NULL ? w->prev[i].nwait : 0;
       view.prev[i].total_ms = w != NULL ? w->prev[i].total_ms : 0.0;
     }
+}
 
-  view_capture_idents ();
+/* owners, queues and the slots seen in them */
+static void
+capture_slots (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w)
+{
+  int i, k;
 
   for (i = 0; i < view.nslot; i++)
     {
@@ -469,8 +463,16 @@ view_capture (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w,
 			      view.st.seen_cpid_of[i][k]);
 	}
     }
-  view_capture_gone ();
-  /* OS side: sampled writer threads first, then names of every owner seen */
+}
+
+/* OS side: sampled writer threads first, then names of every owner seen;
+ * then the wait counts */
+static void
+capture_os (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w)
+{
+  long long readers = 0;
+  int i;
+
   view.nos = 0;
   for (i = 0; w != NULL && i < w->nos; i++)
     {
@@ -480,17 +482,37 @@ view_capture (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w,
     {
       view_add_os (view.tid_slot[i], NULL);
     }
-  {
-    long long readers = 0;
+  for (i = 0; i < lo->count; i++)
+    {
+      readers += rows[i].wr;
+    }
+  /* more waiting readers than threads: a damaged target, no wait counts */
+  view.wait_avail = readers <= THR_MAX
+    && thr_wait_counts (view.wait_cnt, &view.wait_live, (int) readers) == 0;
+}
 
-    for (i = 0; i < lo->count; i++)
-      {
-	readers += rows[i].wr;
-      }
-    /* more waiting readers than threads: a damaged target, no wait counts */
-    view.wait_avail = readers <= THR_MAX
-      && thr_wait_counts (view.wait_cnt, &view.wait_live, (int) readers) == 0;
-  }
+/* read every answer one screen needs from the server, at one moment */
+void
+view_capture (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w,
+	      double dt)
+{
+  tran_geom_refresh ();
+  thr_cache_refresh ();
+  view_stamp_now ();
+  view.seq++;
+  view.hist_n = history_export (view.seq, view.hist_back, view.hist_top);
+  view.hist_known = view.hist_n >= 0;
+  view.hist_n = view.hist_known ? view.hist_n : 0;
+  view.count = lo->count;
+  memcpy (view.rows, rows, (size_t) lo->count * sizeof (CS_ROW));
+  view.dt = dt;
+  capture_window (lo, rows, w);
+
+  view_capture_idents ();
+
+  capture_slots (lo, rows, w);
+  view_capture_gone ();
+  capture_os (lo, rows, w);
   view_disk_end (w, dt);
   view.pool_state = 0;
   view.degraded = degraded;	/* after every probe of this capture */

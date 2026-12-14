@@ -22,10 +22,93 @@
 
 #include "ctv.h"
 
+/* the replay position and pace on a terminal */
+typedef struct
+{
+  int i, n, paused, loaded;
+  double speed;
+} REPLAY_POS;
+
+/* the loaded frame is redrawn as is; the next one is read on from here; any
+ * other is reached from its keyframe */
+static void
+replay_draw (const VIEW_HDR * h, REPLAY_POS * p, char *footer, size_t fn)
+{
+  if (p->i != p->loaded
+      && (p->i == p->loaded + 1 ? view_replay_next () : view_replay_goto (p->i)) != 0)
+    {
+      die ("cannot read frame", "프레임 판독 실패", NULL);
+    }
+  p->loaded = p->i;
+  snprintf (footer, fn,
+	    M ("REPLAY %d/%d  x%g%s   [space] pause  [<] [>] window  "
+	       "[+] [-] speed  %s[q] quit",
+	       "재생 %d/%d  x%g%s   [space] 일시정지  [<] [>] 구간  "
+	       "[+] [-] 속도  %s[q] 종료"), p->i + 1, p->n, p->speed,
+	    p->paused ? M ("  PAUSED", "  일시정지") : "", lang_key ());
+  live_footer = footer;
+  replay_frame_out (h, 1, 0, 0);
+}
+
+/* the next window, or a pause at the end of the record */
+static void
+replay_advance (REPLAY_POS * p)
+{
+  if (!p->paused)
+    {
+      if (p->i < p->n - 1)
+	{
+	  p->i++;
+	}
+      else
+	{
+	  p->paused = 1;	/* end of the record */
+	}
+    }
+}
+
+/* one key of the replay; 1 when stdin is gone */
+static int
+replay_key (REPLAY_POS * p, int key)
+{
+  switch (key)
+    {
+    case KEY_EOF:		/* stdin is gone: nothing can resume a pause */
+      return 1;
+    case ' ':
+      p->paused = !p->paused;
+      break;
+    case KEY_BACK:
+      p->i = p->i > 0 ? p->i - 1 : 0;
+      p->paused = 1;
+      break;
+    case KEY_FWD:
+      p->i = p->i < p->n - 1 ? p->i + 1 : p->i;
+      p->paused = 1;
+      break;
+    case '+':
+      p->speed = p->speed < 64 ? p->speed * 2 : p->speed;
+      break;
+    case '-':
+      p->speed = p->speed > 1.0 / 16 ? p->speed / 2 : p->speed;
+      break;
+    case 'l':
+      use_ko = ko_ok && !use_ko;	/* the loop redraws this frame */
+      break;
+    case 0:			/* no key: the next window */
+      replay_advance (p);
+      break;
+    default:			/* KEY_RESIZE, KEY_IGNORED ..: redraw this frame */
+      break;
+    }
+  return 0;
+}
+
 static void
 replay_interactive (const VIEW_HDR * h, int n, double speed)
 {
-  int i = 0, paused = 0, key, loaded = -1;
+  REPLAY_POS p;
+  int key;
   char footer[200];
 
   if (n == 0)
@@ -37,25 +120,15 @@ replay_interactive (const VIEW_HDR * h, int n, double speed)
     {
       speed = 1;
     }
+  p.i = 0;
+  p.n = n;
+  p.paused = 0;
+  p.loaded = -1;
+  p.speed = speed;
   for (;;)
     {
-      /* the loaded frame is redrawn as is; the next one is read on from
-       * here; any other is reached from its keyframe */
-      if (i != loaded
-	  && (i == loaded + 1 ? view_replay_next () : view_replay_goto (i)) != 0)
-	{
-	  die ("cannot read frame", "프레임 판독 실패", NULL);
-	}
-      loaded = i;
-      snprintf (footer, sizeof (footer),
-		M ("REPLAY %d/%d  x%g%s   [space] pause  [<] [>] window  "
-		   "[+] [-] speed  %s[q] quit",
-		   "재생 %d/%d  x%g%s   [space] 일시정지  [<] [>] 구간  "
-		   "[+] [-] 속도  %s[q] 종료"), i + 1, n, speed,
-		paused ? M ("  PAUSED", "  일시정지") : "", lang_key ());
-      live_footer = footer;
-      replay_frame_out (h, 1, 0, 0);
-      key = key_read (paused ? -1.0 : replay_pace (h) / speed);
+      replay_draw (h, &p, footer, sizeof (footer));
+      key = key_read (p.paused ? -1.0 : replay_pace (h) / p.speed);
       if (key == 'q' || term_stop_requested ())
 	{
 	  /* q or Ctrl-C: this frame stays on the main screen */
@@ -68,49 +141,10 @@ replay_interactive (const VIEW_HDR * h, int n, double speed)
 	    }
 	  return;
 	}
-      switch (key)
+      if (replay_key (&p, key))
 	{
-	case KEY_EOF:		/* stdin is gone: nothing can resume a pause */
 	  live_footer = NULL;	/* footer lives on this stack */
 	  return;
-	case ' ':
-	  paused = !paused;
-	  break;
-	case KEY_BACK:
-	  i = i > 0 ? i - 1 : 0;
-	  paused = 1;
-	  break;
-	case KEY_FWD:
-	  i = i < n - 1 ? i + 1 : i;
-	  paused = 1;
-	  break;
-	case '+':
-	  speed = speed < 64 ? speed * 2 : speed;
-	  break;
-	case '-':
-	  speed = speed > 1.0 / 16 ? speed / 2 : speed;
-	  break;
-	case 'l':
-	  use_ko = ko_ok && !use_ko;	/* the loop redraws this frame */
-	  break;
-	case KEY_RESIZE:	/* resized: redraw this frame */
-	case KEY_IGNORED:
-	  break;
-	case 0:		/* no key: the next window */
-	  if (!paused)
-	    {
-	      if (i < n - 1)
-		{
-		  i++;
-		}
-	      else
-		{
-		  paused = 1;	/* end of the record */
-		}
-	    }
-	  break;
-	default:
-	  break;
 	}
     }
 }

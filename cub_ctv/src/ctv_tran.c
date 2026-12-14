@@ -125,6 +125,33 @@ tr_read_ptr (const SPAN * sp, uint64_t addr, uint64_t * p)
   return (tr_read (sp, addr, p, 8) == 0 && VALID_PTR (*p)) ? 0 : -1;
 }
 
+/* string ranges of the window, gathered by tran_identity_prefetch: per
+ * slot and string one range, the COW _Rep head and the body after it (as
+ * much as a decode reads).  While pf_slot decodes, a read inside one of its
+ * ranges is served from here; anything else is read as before */
+#define PF_LEN (COW_REP_LEN + IDENT_LEN - 1)
+static uint64_t *pf_addr = NULL;
+static unsigned char *pf_buf = NULL, *pf_ok = NULL;
+static int pf_n = 0, pf_cap = 0, pf_slot = -1;
+
+static int
+pf_read (uint64_t addr, void *buf, size_t n)
+{
+  int k;
+
+  for (k = 0; pf_slot >= 0 && pf_slot < pf_n && k < CLIENTIDS_NSTR; k++)
+    {
+      size_t i = (size_t) pf_slot * CLIENTIDS_NSTR + (size_t) k;
+
+      if (pf_ok[i] && addr >= pf_addr[i] && addr + n <= pf_addr[i] + PF_LEN)
+	{
+	  memcpy (buf, pf_buf + i * PF_LEN + (addr - pf_addr[i]), n);
+	  return 0;
+	}
+    }
+  return mem_read (addr, buf, n);
+}
+
 /* COW representations shared by many slots (the empty string, copied
  * names) are decoded once per window */
 #define REP_CACHE_MAX 64
@@ -141,6 +168,7 @@ static void
 rep_cache_reset (void)
 {
   rep_cache_n = 0;
+  pf_n = 0;			/* gathered ranges are of one window too */
 }
 
 /* old ABI: the object is a char* into the heap, _Rep{len,cap,ref} before */
@@ -167,7 +195,7 @@ read_cow_string (const SPAN * sp, uint64_t addr, char *out, size_t outn)
 	}
     }
   out[0] = '\0';
-  if (mem_read (p - COW_REP_LEN, rep, sizeof (rep)) == 0)
+  if (pf_read (p - COW_REP_LEN, rep, sizeof (rep)) == 0)
     {
       len = rd_i64 (rep, 0);
       cap = rd_i64 (rep, 8);
@@ -176,7 +204,7 @@ read_cow_string (const SPAN * sp, uint64_t addr, char *out, size_t outn)
 	  && ref >= -1 && ref < STR_REF_MAX)
 	{
 	  ln = (size_t) len < outn - 1 ? (size_t) len : outn - 1;
-	  if (ln == 0 || mem_read (p, out, ln) == 0)
+	  if (ln == 0 || pf_read (p, out, ln) == 0)
 	    {
 	      if ((size_t) len > ln)
 		{
@@ -228,7 +256,7 @@ read_sso_string (const SPAN * sp, uint64_t addr, char *out, size_t outn)
 	}
       memcpy (out, raw + SSO_LOCAL_OFF, ln);
     }
-  else if (mem_read (p, out, ln) != 0)
+  else if (pf_read (p, out, ln) != 0)
     {
       return -1;
     }
@@ -973,6 +1001,74 @@ ident_cache_setup (void)
   return ident_cache == NULL ? -1 : 0;
 }
 
+/* the string ranges this window's decodes will read, in one gather: every
+ * string of a slot whose cache will not serve it, and the
+ * heap-held user of the others (user_moved).  Nothing is decided here: a
+ * decode reads the same bytes, gathered or not */
+static void
+pf_gather (int n)
+{
+  int t, k, stride = tran_geom.cid_stride;
+  size_t m = (size_t) n * CLIENTIDS_NSTR;
+
+  if (n > pf_cap)
+    {
+      free (pf_addr);
+      free (pf_buf);
+      free (pf_ok);
+      pf_addr = malloc (m * 8);
+      pf_buf = malloc (m * PF_LEN);
+      pf_ok = malloc (m);
+      pf_cap = n;
+      if (pf_addr == NULL || pf_buf == NULL || pf_ok == NULL)
+	{
+	  pf_cap = 0;
+	  return;
+	}
+    }
+  memset (pf_addr, 0, m * 8);
+  for (t = 0; t < n; t++)
+    {
+      const unsigned char *img = span_img + (size_t) t * (size_t) span_len;
+      const IDENT_CACHE *c = &ident_cache[t];
+      unsigned char key[4 + CLIENTIDS_BYTES (SSO_STRIDE)];
+      int32_t trid_v = tran_geom.has_trid ? span_trid[t] : 0;
+      int all;
+
+      if (span_free[t] || !span_ok[t] || !VALID_PTR (tdes_ptrs[t]))
+	{
+	  continue;
+	}
+      memcpy (key, &trid_v, 4);
+      memcpy (key + 4, img, (size_t) span_len);
+      all = c->tdes != tdes_ptrs[t] || c->key == NULL || c->age >= IDENT_CACHE_TTL
+	|| (tran_geom.has_trid && !span_trid_ok[t])
+	|| memcmp (c->key, key, 4 + (size_t) span_len) != 0;
+      for (k = 0; k < CLIENTIDS_NSTR; k++)
+	{
+	  const unsigned char *o = img + (size_t) k * (size_t) stride;
+	  uint64_t p = rd_u64 (o, 0);
+	  size_t i = (size_t) t * CLIENTIDS_NSTR + (size_t) k;
+
+	  if ((!all && (k != 1 || c->rc != 0)) || !VALID_PTR (p))
+	    {
+	      continue;
+	    }
+	  if (stride == COW_STRIDE)
+	    {
+	      pf_addr[i] = p >= COW_REP_LEN ? p - COW_REP_LEN : 0;
+	    }
+	  else if (p != tdes_ptrs[t] + (uint64_t) span_lo + (uint64_t) k * (uint64_t) stride
+		   + SSO_LOCAL_OFF)
+	    {
+	      pf_addr[i] = p;	/* past the local buffer: in the heap */
+	    }
+	}
+    }
+  (void) mem_gather_ok (pf_addr, m, PF_LEN, pf_buf, pf_ok);
+  pf_n = n;
+}
+
 /* one window: the descriptor pointer array in one read, the trid array in
  * one gather, then the CLIENTIDS runs of the slots in use in one gather.
  * Slots not covered fall back to per-slot reads. */
@@ -1031,6 +1127,7 @@ tran_identity_prefetch (void)
 			span_free, span_img, span_ok) == 0)
     {
       prefetch_n = n;
+      pf_gather (n);
     }
 }
 
@@ -1111,6 +1208,7 @@ tran_identity_cached (int tran_index, TRAN_IDENT * id, int32_t * trid)
   memcpy (key, &trid_v, 4);
   memcpy (key + 4, img, (size_t) span_len);
   keyn = 4 + (size_t) span_len;
+  pf_slot = img != buf ? tran_index : -1;	/* its span is the gathered one */
   if (c->tdes == tdes && c->key != NULL && c->age < IDENT_CACHE_TTL
       && memcmp (c->key, key, keyn) == 0 && !user_moved (c, img, tdes))
     {
@@ -1120,6 +1218,7 @@ tran_identity_cached (int tran_index, TRAN_IDENT * id, int32_t * trid)
     {
       if (c->key == NULL && (c->key = malloc (keyn)) == NULL)
 	{
+	  pf_slot = -1;
 	  return tran_identity_mem (tran_index, id, trid);
 	}
       memcpy (c->key, key, keyn);
@@ -1132,6 +1231,7 @@ tran_identity_cached (int tran_index, TRAN_IDENT * id, int32_t * trid)
 			       tran_geom.has_trid ? &trid_v : NULL);
       }
     }
+  pf_slot = -1;
   if (c->rc == 0)
     {
       *id = c->id;

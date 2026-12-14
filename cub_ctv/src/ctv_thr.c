@@ -672,8 +672,14 @@ thr_probe (uint64_t manager_sym, int pid)
 
     for (;;)
       {
-	unsigned char *more = realloc (img, have + step);
+	unsigned char *more;
 
+	if (have + step > THR_IMAGE_MAX)
+	  {
+	    n = 0;		/* no engine has so many: a damaged target */
+	    break;
+	  }
+	more = realloc (img, have + step);
 	if (more == NULL)
 	  {
 	    break;

@@ -148,6 +148,7 @@ pool_walk (uint64_t pool_addr, int nent, POOL_GROUP * g, int maxg,
 	  char name[NAME_MAX_LEN];
 	  int k;
 
+	  stats_untear (chunk + (uint64_t) i * STATS_SIZE, raw + (size_t) i * STATS_SIZE);
 	  if (stats_decode (raw + (size_t) i * STATS_SIZE, &v) != 0)
 	    {
 	      continue;

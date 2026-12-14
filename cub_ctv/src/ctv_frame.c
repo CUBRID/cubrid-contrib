@@ -481,14 +481,15 @@ view_capture (const CS_LAYOUT * lo, const CS_ROW * rows, const LIVE_WIN * w,
       view_add_os (view.tid_slot[i], NULL);
     }
   {
-    int readers = 0;
+    long long readers = 0;
 
     for (i = 0; i < lo->count; i++)
       {
-	readers += (int) rows[i].wr;
+	readers += rows[i].wr;
       }
-    view.wait_avail = thr_wait_counts (view.wait_cnt, &view.wait_live,
-				       readers) == 0;
+    /* more waiting readers than threads: a damaged target, no wait counts */
+    view.wait_avail = readers <= THR_MAX
+      && thr_wait_counts (view.wait_cnt, &view.wait_live, (int) readers) == 0;
   }
   view_disk_end (w, dt);
   view.pool_state = 0;

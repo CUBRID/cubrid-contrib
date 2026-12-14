@@ -159,6 +159,7 @@
 #define THR_INDEX_SCAN     2048	/* bytes of an entry scanned for 'index' */
 
 #define THR_MAX            65536	/* entries cap */
+#define THR_IMAGE_MAX      ((size_t) 256 << 20)	/* entry array bytes (11.x: 5.2 MB at 4,314) */
 
 #define THR_TRAN_REL_MAX   28	/* tran_index: index+28 (3 ints, type, tid, client_id) or +20 (older, 1 int) */
 
@@ -637,6 +638,7 @@ typedef struct
 
 /* ctv_cs.c: critical sections - the CS array layout probe (I-0..I-5), its rows and wait queues */
 int stats_decode (const unsigned char *s, STATS_VIEW * v);
+void stats_untear (uint64_t addr, unsigned char *sb);
 uint64_t cs_wait_queues (const unsigned char *blob, const CS_LAYOUT * lo, int i, uint64_t * head2, int *field);
 const char *cs_layout_probe (uint64_t cs_base, CS_LAYOUT * lo);
 void cs_decode_raw (const unsigned char *blob, const CS_LAYOUT * lo, int i, int32_t * rwlock, uint32_t * wr, uint32_t * ww, int32_t * tran);

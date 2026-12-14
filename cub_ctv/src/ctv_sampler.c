@@ -204,7 +204,11 @@ os_sample (LIVE_WIN * w, const CS_LAYOUT * lo, int k, int cs, uint64_t owner)
     }
   o->t_last = rd->t;
   o->ticks1 = rd->ticks;
-  o->span_ms = (int) ((rd->t - o->t_first) * 1000.0 + 0.5);
+  {
+    double ms = (rd->t - o->t_first) * 1000.0 + 0.5;
+
+    o->span_ms = ms < INT_MAX ? (int) ms : INT_MAX;	/* the tool stopped 24.8 days */
+  }
   o->samples++;
   if (rd->st == 'R')
     {

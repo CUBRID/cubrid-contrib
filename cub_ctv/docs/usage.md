@@ -97,7 +97,7 @@ ix  name                      state        waitR waitW  tran     nenter     nwai
 파이프 출력은 폭 무제한(`--narrow` 가 아니면 한 줄). `| owner  system <스레드명>  thr=T`(한 줄 형식 `[system <스레드명> thr=T]`)는 엔진 스레드(로그 플러시·체크포인트 등)가 쥔 경우다.
 `--detail` 의 필터는 `--detail=NAME`(또는 번호), 아니면 첫 단어(대상) 뒤의 두 번째 단어다. 실행 중인 서버나 CS 이름을 보고 추측하지 않으므로 `cub_ctv demodb --detail LOG`, `cub_ctv --detail demodb LOG`, `cub_ctv --detail=LOG demodb` 는 같고, `cub_ctv --detail LOG demodb` 는 LOG 를 대상으로 읽는다. `--replay` 에서는 첫 단어가 필터다. 맞는 CS 가 없으면 `(일치하는 크리티컬 섹션 없음: …)` 을 찍는다.
 트랜잭션 표는 항상 붙는다. 클라이언트 신원 레이아웃(CLIENTIDS)은 첫 클라이언트를 볼 때 확정되므로, 클라이언트를 한 번도 보지 못했으면 `(클라이언트 신원 없음: 접속 클라이언트가 없거나 CLIENTIDS 레이아웃 미인식)`, 확정 후 지금 0개면 `(클라이언트 트랜잭션 없음)`, 표를 읽을 수 없으면 사유 한 줄.
-CS 표 바로 아래 `스레드 대기: 실스레드 N개, 대기 중 N개 - 락 N · 크리티컬 섹션 N` 한 줄은 지금 엔진 스레드들이 무엇을 기다리는지다(I-18 이 검증된 서버만). 지금 suspend 상태(I-20 의 TS_WAIT)인 스레드만 세고, CS reader 대기는 CS 들의 waitR 합을 넘지 않게 센다(엔진의 resume_status 는 깨어난 뒤에도 마지막 사유를 남기기 때문).
+CS 표 바로 아래 `스레드 대기: 실스레드 N개, 대기 중 N개 - 락 N · 크리티컬 섹션 N` 한 줄은 지금 엔진 스레드들이 무엇을 기다리는지다(I-18 이 검증된 서버만). 지금 suspend 상태(I-20 의 TS_WAIT)인 스레드만 세고, CS reader 대기는 스레드의 resume_status 로 세지 않고 CS 들의 waitR 합으로 센다(엔진의 resume_status 는 깨어난 뒤에도 마지막 사유를 남기기 때문).
 
 ### 2.2 라이브 (`-i`)
 
@@ -130,7 +130,7 @@ ix  name                      occ% occ-bar     wait%   enter/s    wait/s waitR w
 
 #### 터미널 전체 화면 (라이브·재생 공통) — 요약 화면
 
-터미널에서는 구간마다 아래 세 블록을 제자리 갱신한다. 숫자는 같은 구간의 집계이고, 해석(판정·설명)은 도구가 붙인다.
+터미널에서는 구간마다 아래 네 블록(판정·대기 발생 순위·스레드 대기·세션)을 제자리 갱신한다. 숫자는 같은 구간의 집계이고, 해석(판정·설명)은 도구가 붙인다.
 
 ```text
 cub_ctv - demodb (pid 3912964)  02:42:23  구간 1.0s  (100Hz, samples=101)
@@ -279,9 +279,9 @@ RWLOCK/RMUTEX 는 엔진이 nwait 를 집계하지 않으므로 nwait 컬럼이 
 
 ### 2.6 `--json`
 
-스냅샷 1문서, 최상위 키 순서: `tool, pid, db, ts, layout{stride,count,stats_off}, degraded, cs, thread_wait, log_disk, trans_available, identities_locked, trans`.
+스냅샷 1문서, 최상위 키 순서: `tool, pid, db, ts, time, layout{stride,count,stats_off}, degraded, cs, thread_wait, log_disk, trans_available, identities_locked, trans`.
 `cs` 원소: `ix, name, rwlock, waitR, waitW, tran, thr, owner, wq[{thr,tran}], nenter, nwait, nreenter, total_ms, max_ms`. `owner` 는 writer 가 있을 때만이며, 클라이언트면 `{tran,user,program,login,host,client_ip,cpid}`, 엔진 스레드면 `{system:true,comm}`. 구간 중 관측한 체인을 보일 때는 `wq_seen` 이 붙고, 통계 블록이 검증되지 않은 행에는 `nenter … max_ms` 가 없다. `trans` 원소는 `{idx,trid,user,program,login,host,client_ip,cpid}` 이고 trid 가 검증되지 않으면 `null`.
-라이브: 최상위 `tool, pid, db, ts, layout, degraded, samples, dt, cs, thread_wait, log_disk` 를 윈도우당 1줄. 행별로 `occ_pct, wait_pct, enter_s, wait_s` 가 붙는다(`trans` 없음).
+라이브: 최상위 `tool, pid, db, ts, time, layout, degraded, samples, dt, cs, thread_wait, log_disk` 를 윈도우당 1줄. 행별로 `occ_pct, wait_pct, enter_s, wait_s` 가 붙는다(`trans` 없음).
 `--trans --json` 은 `cs` 없이 `trans_available, trans` 를 담는다.
 `--replay <라이브 기록> --trans --json` 은 윈도우마다 `trans` 만 담은 1줄을 낸다.
 
@@ -324,8 +324,8 @@ cub_ctv demodb --dump detail.json         # 디테일 덤프 (재생 불가)
 | 줄 | 내용 |
 |---|---|
 | `H` | pid, 라이브 여부, hz, 표시 주기, 스레드 수, 강등 비트, stride·count·stats_off, DB, 라이브러리, 트랜잭션 강등 사유 |
-| `F` | 프레임 시작: 시각, CS 수, 샘플 수, 구간 길이, 트랜잭션 가용·CLIENTIDS 잠금·trid 검증·슬롯 수, 풀 상태, 풀 절단 위치 |
-| `C` | CS 한 행: 상태·대기자·tran·소유자 tid·대기 큐 머리·카운터 + 라이브 집계(점유·대기 샘플, 목격 소유자·대기 큐, 직전 nenter/nwait/total_ms, 목격 소유자의 클라이언트 pid(−1 모름)) |
+| `F` | 프레임 시작: 시각, CS 수, 샘플 수, 구간 길이, 트랜잭션 가용·CLIENTIDS 잠금·trid 검증·슬롯 수, 풀 상태, 풀 절단 위치, (시간대를 알면) UTC 오프셋 초 |
+| `C` | CS 한 행: CS 이름, 상태·대기자·tran·소유자 tid·대기 큐 머리·카운터 + 라이브 집계(점유·대기 샘플, 목격 소유자·대기 큐, 직전 nenter/nwait/total_ms, 목격 소유자의 클라이언트 pid(−1 모름)) |
 | `K` | 신원 키프레임 여부: 1 = 이 프레임이 모든 신원을 담음(기록 첫 프레임과 60프레임마다), 0 = 직전 프레임 대비 바뀐 것만(`I` 갱신·`X` 제거). `K` 없는 프레임은 모든 신원을 담은 것으로 읽음 |
 | `I` | 트랜잭션 신원: idx, trid, 클라이언트 pid(cpid), info, user, program, login, host, ip |
 | `X` | 직전 프레임에 있던 신원 idx 가 사라짐(`K 0` 프레임) |

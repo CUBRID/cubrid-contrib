@@ -64,9 +64,10 @@
 | `ctv_thr.c`, `ctv_pool.c`, `ctv_tran.c` | `ctv_json.c` (`json_fstr`, `json_ident`) | 덤프 JSON 출력 |
 | `ctv_msg.c` (`die`) | `ctv_term.c` (`screen_restore`) | 종료 전 화면 복원 |
 | `ctv_pool.c` | `ctv_term.c` (`clr`) | 풀 표의 색 |
-| `ctv_frame.c` | `ctv_verdict.c` (`history_export`), `ctv_term.c` (`mono_s`) | 이력 내보내기, 큐 순회 시각 확인 |
+| `ctv_frame.c` | `ctv_verdict.c` (`history_export`), `ctv_term.c` (`mono_s`), `ctv_rows.c` (`row_owner`) | 이력 내보내기, 큐 순회 시각 확인, 소유자 tid 를 프레임의 tid 목록에 넣기 |
+| `ctv_os.c`, `ctv_thr.c`, `ctv_tran.c` | `ctv_term.c` (`mono_s`) | 판독·재탐색 시각 |
 
-상태는 대체로 한 모듈이 소유한다: 스레드 필드는 `ctv_thr.c`(FIELD·SCHED), 강등 비트는 `deg_set`, tty 상태는 `ctv_term.c`, 기록 파일 상태는 `ctv_rec.c`. 남의 상태를 직접 쓰는 예외는 `thr_probe_entries` 의 `thr_geom` 배열 위치, `pool_dump` 의 프레임 풀 필드(`view.pool_state/npool/pool_truncated`), `view_disk_begin` 의 `LIVE_WIN` 디스크 기준값, `cub_ctv.c` 의 `color_on` 이다. 프로브는 거부 사유를 반환값으로 돌려준다(전역 없음).
+상태는 대체로 한 모듈이 소유한다: 스레드 필드는 `ctv_thr.c`(FIELD·SCHED), 강등 비트는 `deg_set`, tty 상태는 `ctv_term.c`, 기록 파일 상태는 `ctv_rec.c`. 남의 상태를 직접 쓰는 예외는 `thr_match_at`(`thr_probe_entries` 가 부름)의 `thr_geom` 배열 위치(base·stride·off_index), `pool_dump` 의 프레임 풀 필드(`view.pool_state/npool/pool_truncated`), `view_disk_begin` 의 `LIVE_WIN` 디스크 기준값, `cub_ctv.c` 의 `color_on` 이다. 프로브는 거부 사유를 반환값으로 돌려준다(전역 없음).
 
 ## 3. 기하 결정 방식
 
@@ -80,7 +81,7 @@
 | CLIENTIDS | std::string 6개 + pid 패턴 (libstdc++ COW/SSO 양 ABI), 테이블 3등분 증인 투표 |
 | 스레드 엔트리 배열 | `Manager` 객체 내 포인터로서 `index == 1,2,3,4` |
 | `m_id` | 비0·고유·사용자주소 값 개수가 스레드 수 근처인 후보들 중 I-17(OS tid) 이 확인하는 것; I-17 불가 시 개수 = 스레드 수 − 1(여유 8)인 유일 후보 |
-| 대기 체인 | 엔진이 깨우는 순서대로 promoter 대기 큐, 이어서 writer 대기 큐(한 체인으로, 겹치는 칸에서 중단). `next_wait_thrd` 오프셋(양 끝이 CS 대기 코드인 링크만 셈): resume_status 뒤 64B 에서 전 엔트리 값이 0 또는 다른 엔트리 포인터인 후보 중 이미지에서 포인터를 보인 유일 후보, 또는 큐 홉 3회에서 단독으로 포인터를 보이고 다른 후보는 한 번도 보이지 않은 후보로 확정(I-19); 매 홉이 배열 내 엔트리인지 확인, 순환 시 중단 |
+| 대기 체인 | 엔진이 깨우는 순서대로 promoter 대기 큐, 이어서 writer 대기 큐(한 체인으로, 겹치는 칸에서 중단). `next_wait_thrd` 오프셋(양 끝이 CS 대기 코드인 링크만 셈): resume_status 뒤 64B 에서 전 엔트리 값이 0 또는 다른 엔트리 포인터인 후보 중 이미지에서 포인터를 보인 유일 후보, 또는 서로 다른 큐 링크 3개에서 단독으로 포인터를 보이고(같은 링크를 다시 지나도 세지 않음) 다른 후보는 한 번도 보이지 않은 후보로 확정(I-19); 매 홉이 배열 내 엔트리인지 확인, 순환 시 중단 |
 | OS tid | `m_id` → struct pthread 안에서 표본(최대 32개, 4개 이상) 중 최대 8개를 뺀 나머지가 `/proc/<pid>/task` 의 서로 다른 tid 인 유일 오프셋, 전 실스레드로 확인 (I-17) |
 | 대기 사유 | `resume_status`: 전 엔트리 0..27, 실스레드에서 3종 이상·CS 범위 도달·희소(카운터 배제)한 유일 오프셋(여럿이면 suspended 코드를 가진 것; 유휴로 2종뿐이면 유일 후보를 잠정 채택); CS 대기 큐 머리가 7..12 를 읽는지로 런타임 확인, 잠정이면 재프로빙 일정대로 다시 찾음(스레드 생멸 시 앞당김) (I-18) |
 
@@ -104,7 +105,7 @@
 | I-9 | CLIENTIDS: 문자열 6개(COW/SSO) 인쇄 가능, 내용 있음, pid ∈ [0, 2²²) | 후보 기각 |
 | I-10 | 다른 디스크립터 증인 투표: 반대 ≥ 2 ∧ 반대 > 찬성일 때만 기각 | 후보 기각 |
 | I-11 | trid == −1 인 슬롯은 클라이언트 아님 | 행 숨김 |
-| I-12 | 통계 풀 청크: type ∈ 0..4, 사용 수 일치, next 유효 | 풀 생략 |
+| I-12 | 통계 풀 청크: type ∈ 0..4, 사용 수가 센 항목 수와 ±2 안, next 유효 | 풀 생략 |
 | I-13 | ELF 표 범위 ⊂ 파일, 오프셋 8바이트 정렬, entsize 일치 | 거부 / 그 섹션 건너뜀 |
 | I-14 | 스레드 엔트리 배열: `Manager` 안 포인터로서 `index == 1,2,3,4`, 배열 전체 256 MiB 이하 | 스레드 정보 없음 |
 | I-15 | entry.tran_index = index+28 또는 +20 중 값 범위를 만족하는 유일 후보 | 대기자 tran 없음 |
@@ -117,7 +118,7 @@
 ## 4. 라이브 샘플링
 
 - 100Hz 로 CS 배열(18 × 160B)을 pread. 대기자가 있으면 큐 홉도 읽는다(새 머리는 CS당 최대 20Hz, 같은 머리는 0.25초마다 재순회, 새 머리는 닻 재확인 8B 포함). 윈도우마다 occ%/wait% (샘플 비율), enter/s·wait/s (누적 카운터의 구간 증가량; 어느 CS 의 카운터가 4,096 넘게 준 구간 — 리셋·넘침 — 은 0).
-- 윈도우 중 목격된 writer 소유자(tran·thr)와 대기 큐 머리를 기억해 표시한다. 샘플마다 "누가 쥐고/기다리나"를 (cs, kind, tran, 클라이언트 pid) 단위로 세어(`ACT`) 요약 화면의 세션 블록과 판정에 쓴다; 대기자의 tran 은 목격 즉시 읽는다.
+- 윈도우 중 목격된 writer 소유자(tran·thr)와 대기 큐 머리를 기억해 표시한다. 샘플마다 "누가 쥐고/기다리나"를 (cs, kind, tran, 클라이언트 pid) 단위로(엔진 스레드·모르는 tran 은 스레드별로) 세어(`ACT`) 요약 화면의 세션 블록과 판정에 쓴다; 대기자의 tran 은 목격 즉시 읽는다.
 - 트랜잭션 슬롯은 재사용된다(엔진은 해제된 가장 낮은 슬롯부터 재배정). 그래서 목격한 클라이언트 tran(보유는 샘플마다, 대기 홉은 걷기 때)마다 그 슬롯 CLIENTIDS 의 pid 4B 를 tran 당 최대 0.05초에 1회 읽어 함께 남긴다(`client_pid` → `tran_client_pid`). 구간 끝 캡처는 목격한 (tran, pid) 가 지금 그 슬롯에 없거나, 같은 pid 로 남았지만 신원이 구간 시작과 다르면(연결을 유지한 CAS 가 다음 클라이언트를 다른 DB 사용자로 받음) 직전 캡처(= 구간 시작)의 신원을 프레임의 `gone` 목록(기록 `J` 줄)으로 옮기고, 렌더러는 `view_identity_seen` 으로 현재 클라이언트 대신 그 신원(`disconnected` 표시) 또는 현재 신원과 이전 사용자(`user was …`)를 보인다. 측정(같은 경합 부하, 동시 실행): read 시스템 호출 301 → 328회/s(+27), 판독량 약 305KB/s 그대로, 유휴는 100회/s 그대로.
 - 스레드 `m_id`·tid 캐시는 1초에 1회 procfs 의 task 목록과 비교한다. 두 동작은 서로 독립이다.
 

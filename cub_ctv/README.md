@@ -72,7 +72,7 @@ cub_ctv --help                           # 옵션 도움말
 tests/t9_quick_trace.sh demodb           # 이 서버에서 추적이 되는지 15초 확인 (부하+화면+판정)
 ```
 
-대상은 DB 이름 또는 PID. `--dump`는 `-i`와, `--replay`는 `-i`/`--dump`/`--record`와 함께 쓸 수 없다.
+대상은 DB 이름 또는 PID. `--dump`는 `-i`와, `--replay`는 `-i`/`--dump`/`--record`/`--pid`와 함께 쓸 수 없다.
 
 ### 2.1 기록 파일과 디테일 덤프 (Record vs Detail dump)
 

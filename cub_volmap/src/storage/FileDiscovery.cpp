@@ -82,8 +82,9 @@ namespace cub_volmap
     return (wantType == FILE_LAST || rawType == static_cast<INT32> (wantType));
   }
 
-  /* Returns true ONLY when the entire extdata chain completed cleanly to VPID_ISNULL.
-   * Returning false lets callers invalidate hdrLsa so partial tables are never cached. */
+  /* Returns true ONLY when the entire extdata chain completed cleanly to VPID_ISNULL
+   * without encountering a refresh-skipped volume. Returning false lets callers
+   * invalidate hdrLsa so partial tables are never cached across recovery. */
   bool FileDiscovery::walkExtdata (Volume &vol, const char *iopage, int offset, bool isPartial, int fileIdx)
   {
     const int prv = userAreaOffset ();
@@ -97,6 +98,7 @@ namespace cub_volmap
 	     | static_cast<uint64_t> (static_cast<uint32_t> (pid));
     };
     PAGEID curPageId = files_.writeAt (fileIdx).vfid.fileid;
+    bool sawSkippedVol = false;
 
     for (int guard = 0; guard < 1000000; guard++)
       {
@@ -140,9 +142,10 @@ namespace cub_volmap
 	      }
 
 	    Volume *sv = vols_.findByVolId (vsid.volid);
-	    if (sv != nullptr && vsid.sectid >= 0 && vsid.sectid < sv->writeNSectTotal ())
+	    if (sv != nullptr && sv->refreshSkipped ())
 	      {
-		if (sv->refreshSkipped ())
+		sawSkippedVol = true;
+		if (vsid.sectid >= 0 && vsid.sectid < sv->writeNSectTotal ())
 		  {
 		    const auto &w = sv->write ();
 		    const size_t sid = static_cast<size_t> (vsid.sectid);
@@ -152,8 +155,11 @@ namespace cub_volmap
 			f.allocPages += w.alloc[sid];
 			f.sects.push_back (SectorRef{vsid.volid, vsid.sectid, w.pagebm[sid]});
 		      }
-		    continue;
 		  }
+		continue;
+	      }
+	    if (sv != nullptr && vsid.sectid >= 0 && vsid.sectid < sv->writeNSectTotal ())
+	      {
 		auto &w = sv->write ();
 		const size_t sid = static_cast<size_t> (vsid.sectid);
 		if (!w.stab[sid] || (w.owner[sid] >= 0 && w.owner[sid] != fileIdx))
@@ -196,7 +202,7 @@ namespace cub_volmap
 	const VPID next = extdata->vpid_next;
 	if (VPID_ISNULL (&next))
 	  {
-	    return true;
+	    return !sawSkippedVol;
 	  }
 	curVol = vols_.findByVolId (next.volid);
 	if (curVol == nullptr || next.pageid < 0 || !curVol->readIoPage (next.pageid, cur.data ()))

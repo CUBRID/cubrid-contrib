@@ -121,12 +121,36 @@ namespace cub_volmap
     const DKNSECTS nsect = writeNSectTotal ();
     const DKNPAGES stabNPages = (write_ == &shadow_) ? writeStabNPages_ : stabNPages_;
     const PAGEID stabFirst = (write_ == &shadow_) ? writeStabFirst_ : stabFirst_;
-    if (stabOutOfRange_ || stabNPages <= 0)
+    auto restoreShadowOnFail = [&] () {
+      if (write_ == &shadow_ && !read_.stab.empty ())
+	{
+	  const size_t ncopy = std::min (read_.stab.size (), write_->stab.size ());
+	  std::copy_n (read_.stab.begin (), ncopy, write_->stab.begin ());
+	  if (write_->stab.size () > ncopy)
+	    {
+	      std::fill (write_->stab.begin () + static_cast<ptrdiff_t> (ncopy), write_->stab.end (), 0);
+	    }
+	}
+    };
+    if (stabOutOfRange_ || stabNPages <= 0 || nsect <= 0)
       {
+	restoreShadowOnFail ();
 	return false;
       }
     const int prv = userAreaOffset ();
     const int byteEnd = std::min (prv + userSize_, static_cast<int> (iopagesize_));
+    if (byteEnd <= prv)
+      {
+	restoreShadowOnFail ();
+	return false;
+      }
+    const uint64_t bitsPerPage = static_cast<uint64_t> (byteEnd - prv) * static_cast<uint64_t> (CHAR_BIT);
+    const uint64_t neededPages = (static_cast<uint64_t> (nsect) + bitsPerPage - 1) / bitsPerPage;
+    if (static_cast<uint64_t> (stabNPages) < neededPages)
+      {
+	restoreShadowOnFail ();
+	return false;
+      }
     std::vector<char> iopage (static_cast<size_t> (iopagesize_));
     std::vector<unsigned char> tmpStab (static_cast<size_t> (nsect), 0);
     DKNSECTS sect = 0;
@@ -136,15 +160,7 @@ namespace cub_volmap
 	const long pid = static_cast<long> (stabFirst) + i;
 	if (pid < 0 || pid > INT32_MAX || !readIoPage (static_cast<PAGEID> (pid), iopage.data ()))
 	  {
-	    if (write_ == &shadow_ && !read_.stab.empty ())
-	      {
-		const size_t ncopy = std::min (read_.stab.size (), write_->stab.size ());
-		std::copy_n (read_.stab.begin (), ncopy, write_->stab.begin ());
-		if (write_->stab.size () > ncopy)
-		  {
-		    std::fill (write_->stab.begin () + static_cast<ptrdiff_t> (ncopy), write_->stab.end (), 0);
-		  }
-	      }
+	    restoreShadowOnFail ();
 	    return false;
 	  }
 	for (int b = prv; b < byteEnd && sect < nsect; b++)
@@ -155,6 +171,11 @@ namespace cub_volmap
 		tmpStab[static_cast<size_t> (sect)] = (byte >> k) & 1;
 	      }
 	  }
+      }
+    if (sect < nsect)
+      {
+	restoreShadowOnFail ();
+	return false;
       }
     write_->stab.swap (tmpStab);
     return true;
@@ -180,6 +201,19 @@ namespace cub_volmap
 	|| vhdr->volid != volid_ || vhdr->iopagesize != iopagesize_ || vhdr->sect_npgs != kSectNPages
 	|| vhdr->stab_npages <= 0 || vhdr->stab_first_page < 0 || vhdr->nsect_total <= writeNSectTotal ()
 	|| vhdr->nsect_total > INT32_MAX / kSectNPages)
+      {
+	return false;
+      }
+
+    const int prv = userAreaOffset ();
+    const int byteEnd = std::min (prv + userSize_, static_cast<int> (iopagesize_));
+    if (byteEnd <= prv)
+      {
+	return false;
+      }
+    const uint64_t bitsPerPage = static_cast<uint64_t> (byteEnd - prv) * static_cast<uint64_t> (CHAR_BIT);
+    const uint64_t neededPages = (static_cast<uint64_t> (vhdr->nsect_total) + bitsPerPage - 1) / bitsPerPage;
+    if (static_cast<uint64_t> (vhdr->stab_npages) < neededPages)
       {
 	return false;
       }

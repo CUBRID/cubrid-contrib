@@ -138,7 +138,8 @@ namespace cub_volmap
       static_assert (sizeof (TrackItem) == 16, "TrackItem must match 16-byte on-disk FILE_TRACK_ITEM");
 
       bool readFileHeader (Volume *vol, PAGEID pageid, int wantType, char *iopage);
-      bool walkExtdata (Volume &vol, const char *iopage, int offset, bool isPartial, int fileIdx);
+      bool walkExtdata (Volume &vol, const char *iopage, int offset, bool isPartial, int fileIdx,
+			bool skipPreserved = false);
       int tryFileHeader (Volume &vol, PAGEID pageid, const char *iopage);
       void probeSector (Volume &vol, DKNSECTS sect, char *iopage, int npages);
 

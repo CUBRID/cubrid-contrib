@@ -85,7 +85,8 @@ namespace cub_volmap
   /* Returns true ONLY when the entire extdata chain completed cleanly to VPID_ISNULL
    * without encountering a refresh-skipped volume. Returning false lets callers
    * invalidate hdrLsa so partial tables are never cached across recovery. */
-  bool FileDiscovery::walkExtdata (Volume &vol, const char *iopage, int offset, bool isPartial, int fileIdx)
+  bool FileDiscovery::walkExtdata (Volume &vol, const char *iopage, int offset, bool isPartial, int fileIdx,
+				   bool skipPreserved)
   {
     const int prv = userAreaOffset ();
     std::vector<char> cur (static_cast<size_t> (vols_.maxIoPageSize ()));
@@ -145,7 +146,7 @@ namespace cub_volmap
 	    if (sv != nullptr && sv->refreshSkipped ())
 	      {
 		sawSkippedVol = true;
-		if (vsid.sectid >= 0 && vsid.sectid < sv->writeNSectTotal ())
+		if (!skipPreserved && vsid.sectid >= 0 && vsid.sectid < sv->writeNSectTotal ())
 		  {
 		    const auto &w = sv->write ();
 		    const size_t sid = static_cast<size_t> (vsid.sectid);
@@ -1307,28 +1308,21 @@ namespace cub_volmap
 	  }
       }
 
+    /* Mark invalidated / identity-changed file indices during the fi loop and sweep skipped
+     * volumes once before the delta probe (O(D + S_skip) instead of O(D * S_skip)). */
+    std::vector<uint8_t> clearedOwners;
+    bool anyCleared = false;
     auto clearSkippedOwners = [&] (int fi) {
-      if (!anySkipped || fi < 0)
+      if (!anySkipped || fi < 0 || fi >= existingCount)
 	{
 	  return;
 	}
-      for (int vi = 0; vi < vols_.count (); vi++)
+      if (clearedOwners.empty ())
 	{
-	  Volume &sv = vols_.at (vi);
-	  if (!sv.refreshSkipped ())
-	    {
-	      continue;
-	    }
-	  auto &w = sv.write ();
-	  const DKNSECTS ns = sv.writeNSectTotal ();
-	  for (DKNSECTS s = 0; s < ns; s++)
-	    {
-	      if (w.owner[static_cast<size_t> (s)] == fi)
-		{
-		  w.owner[static_cast<size_t> (s)] = -1;
-		}
-	    }
+	  clearedOwners.assign (static_cast<size_t> (existingCount), 0);
 	}
+      clearedOwners[static_cast<size_t> (fi)] = 1;
+      anyCleared = true;
     };
     auto invalidateFile = [&] (int fi) {
       clearSkippedOwners (fi);
@@ -1497,14 +1491,14 @@ namespace cub_volmap
 	bool complete = true;
 	if (fhead->offset_to_partial_ftab >= 0)
 	  {
-	    if (!walkExtdata (*vol, iopage.data (), fhead->offset_to_partial_ftab, true, fi))
+	    if (!walkExtdata (*vol, iopage.data (), fhead->offset_to_partial_ftab, true, fi, identityChanged))
 	      {
 		complete = false;
 	      }
 	  }
 	if (fhead->offset_to_full_ftab >= 0)
 	  {
-	    if (!walkExtdata (*vol, iopage.data (), fhead->offset_to_full_ftab, false, fi))
+	    if (!walkExtdata (*vol, iopage.data (), fhead->offset_to_full_ftab, false, fi, identityChanged))
 	      {
 		complete = false;
 	      }
@@ -1512,6 +1506,32 @@ namespace cub_volmap
 	/* Only cache the sector list if BOTH tables walked to completion. */
 	f.hdrLsa = complete ? LsaUtil::headerLsaForCache (iopage.data ()) : 0;
 	rfWalked_++;
+      }
+
+    if (anyCleared)
+      {
+	for (int vi = 0; vi < vols_.count (); vi++)
+	  {
+	    Volume &sv = vols_.at (vi);
+	    if (!sv.refreshSkipped ())
+	      {
+		continue;
+	      }
+	    auto &w = sv.write ();
+	    const DKNSECTS ns = sv.writeNSectTotal ();
+	    for (DKNSECTS s = 0; s < ns; s++)
+	      {
+		if ((s & 4095) == 0 && isStopped ())
+		  {
+		    return false;
+		  }
+		const int ow = w.owner[static_cast<size_t> (s)];
+		if (ow >= 0 && ow < existingCount && clearedOwners[static_cast<size_t> (ow)] != 0)
+		  {
+		    w.owner[static_cast<size_t> (s)] = -1;
+		  }
+	      }
+	  }
       }
 
     if (trackerState () == 1)

@@ -58,24 +58,29 @@ jobs:
       - name: Determine version
         id: ver
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           case "${GITHUB_EVENT_NAME}" in
             push)
               v="${GITHUB_REF_NAME#cub_volmap-v}" ;;
             workflow_dispatch)
-              v="${{ inputs.version }}" ;;
+              v="${INPUT_VERSION}" ;;
             *)
-              v="0.0.0-pr${{ github.event.pull_request.number }}" ;;
+              v="0.0.0-pr${PR_NUMBER}" ;;
           esac
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "building cub_volmap $v"
 
       - name: Build, check and package
         shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cd "$TOOL_DIR"
-          sh tools/release.sh "${{ steps.ver.outputs.version }}"
+          sh tools/release.sh "$VERSION"
 
       - name: Offline smoke test (CLI only)
         shell: bash

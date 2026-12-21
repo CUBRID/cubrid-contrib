@@ -846,6 +846,13 @@ namespace cub_volmap
   {
     permInodeChangedOut = false;
     bool changed = false;
+    auto eraseRecoveredSkip = [this] (int volid) {
+      skipped_.erase (std::remove_if (skipped_.begin (), skipped_.end (),
+				      [volid] (const SkippedVolume &sk) {
+					return !sk.fromTempScan && sk.listedVolId == volid;
+				      }),
+		      skipped_.end ());
+    };
 
     if (!vinfPath_.empty ())
       {
@@ -865,6 +872,7 @@ namespace cub_volmap
 		OpenError err;
 		if (openVolume (e.path, err, quiet, true, e.volid))
 		  {
+		    eraseRecoveredSkip (e.volid);
 		    changed = true;
 		  }
 	      }
@@ -945,6 +953,7 @@ namespace cub_volmap
 		      {
 			break;
 		      }
+		    eraseRecoveredSkip (static_cast<int> (nextId));
 		    changed = true;
 		    const Volume &opened = *vols_.back ();
 		    cur = VolumeChainHeader{};

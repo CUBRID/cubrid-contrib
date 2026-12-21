@@ -28,10 +28,12 @@ cub_volmap [옵션] <database-name | vinf-path | volume-file>
      - `next_vol_fullname` 경로에 파일이 없거나, 열린 파일이 헤더 경로와 다른 디렉터리에 복사된
        경우(`isVolumeRelocated()`) 그 basename 을 입력 파일 디렉터리에서 우선 찾는다(발견 시 basename
        대체 사실을 헤더에 표시 — 복사본이 원본 DB 볼륨을 섞지 않음). 그래도 없으면 그 지점에서 끊고 헤더에
-       `chain broken at vol N: <path>` 를 표시한다.
+       `chain broken at vol N: <path>` 를 표시하며, `SKIPPED VOLUMES` / JSON `skipped_volumes` 에도 기록해
+       종료코드 3(체인 볼륨 헤더 손상 + `--check` 면 2, `-V` 로 열린 볼륨만 선택하면 제외)을 낸다.
      - 입력 파일의 `volid` 가 0 이 아니면 `vol_fullname` 에서 `_xNNN` 을 떼어 같은 디렉터리의
        볼륨 0 을 찾고 체인이 입력 볼륨에 닿는지 검증한다. 닿지 않으면 입력 볼륨 1개만 열고
-       헤더에 `single volume (vol 0 not found)` 를 적는다.
+       헤더에 `single volume (vol 0 not found)` 를 적으며, `SKIPPED VOLUMES` / JSON `skipped_volumes` 에도 기록해
+       종료코드 3(`-V` 로 열린 볼륨만 선택하면 제외)을 낸다.
      - 임시 볼륨은 기존 `scanTempVolumes` 디렉터리 탐색으로 포함하고, DB 이름은 볼륨 0 의
        `vol_fullname` basename 으로 정한다(`rescanLiveVolumes` 도 vinf 없으면 동일 체인 사용).
   d. vinf 가 없을 때 `_lgat` 는 `<볼륨0 디렉터리>/<db>_lgat` 에서 찾고, 없으면
@@ -103,7 +105,7 @@ cub_volmap [옵션] <database-name | vinf-path | volume-file>
 `[sp/rtn/tab]drill-down [1-3]box [f]iles [bksp]up [<>]volfile [r]efresh [a]uto [m]resid [!]diag [l]한글 [h]elp [q]uit` 순이다
 (`b` = 버퍼풀 층 토글 `--bufmap` 지정 시, `p` = 논리 체인 뷰, `c` = 커서 스타일 토글, `g` = ASCII 테두리·배지 — 키바에는 안 나오지만 동작한다).
 
-`[r]` 와 자동 새로고침(`a`)은 지도를 다시 읽을 뿐 아니라 **라이브 볼륨 목록(`rescanLiveVolumes`)도 재스캔**한다: `_vinf` 에 `addvoldb` 등으로 새로 추가된 영구 볼륨(vinf 미지정 시 볼륨 헤더 체인의 새 `next_volid` 포함)과 쿼리 spill 용 temp 볼륨(`<db>_t<NNNNN>`)을 즉시 목록에 반영하고, 사라진 temp 볼륨을 제거하며, 기존 영구 볼륨의 inode 변경 시 재시작 권고 경고를 띄운다. `DiskIoMonitor` 는 유휴 3초/활성 1초 간격으로 상시 관측하며, 1초 주기 `ProcessMonitor::scan` 과 보류(`hold_`)는 `gateActive` 일 때만 동작하고 `a`·`m`·`b` 토글 시 즉시 1회 갱신해 헤더의 `server: ...`(또는 `⏸ ... paused`)에 반영한다. `⚠ N [!]` 진단 배지는 초기 스캔 완료 후 및 새로고침·볼륨 목록 변경·볼륨 전환 시(`refreshLiveDiagnostics()`) 갱신된다.
+`[r]` 와 자동 새로고침(`a`)은 지도를 다시 읽을 뿐 아니라 **라이브 볼륨 목록(`rescanLiveVolumes`)도 재스캔**한다: `_vinf` 에 `addvoldb` 등으로 새로 추가된 영구 볼륨(vinf 미지정 시 볼륨 헤더 체인의 새 `next_volid` 포함)과 쿼리 spill 용 temp 볼륨(`<db>_t<NNNNN>`)을 즉시 목록에 반영하고, 이전에 실패해 스킵된 영구 볼륨이 복구되면 스킵·진단 항목을 자동 제거하며, 사라진 temp 볼륨을 제거하고 기존 영구 볼륨의 inode 변경 시 재시작 권고 경고를 띄운다. `DiskIoMonitor` 는 유휴 3초/활성 1초 간격으로 상시 관측하며, 1초 주기 `ProcessMonitor::scan` 과 보류(`hold_`)는 `gateActive` 일 때만 동작하고 `a`·`m`·`b` 토글 시 즉시 1회 갱신해 헤더의 `server: ...`(또는 `⏸ ... paused`)에 반영한다. `⚠ N [!]` 진단 배지는 초기 스캔 완료 후 및 새로고침·볼륨 목록 변경·볼륨 전환 시(`refreshLiveDiagnostics()`) 갱신된다.
 
 ### 옆에서 도는 것의 감지 (/proc 만 읽는다)
 
@@ -159,7 +161,7 @@ JSON(`server`·`maintenance`·`disk`)에 적히고, 인터랙티브에서는 2�
 | Enter / Bksp (포커스 중) | Enter = Space와 동일(전진) / Bksp = 후퇴. **슬롯(최심부)에서는 화살표=선택뿐이고 space/bksp 어느 쪽이든 지도 복귀** |
 | `[` `]` | (드릴다운 오버레이가 열린 상태에서) 패널에 표시할 페이지를 커서 섹터의 할당 페이지 사이에서 순회 |
 | `f` | **파일 뷰** — 볼륨의 파일 목록 오버레이(이름·섹터 수). 위/아래로 고르면 **그 파일/객체 소유 셀은 종류별 배경색(힙 남색·인덱스 진초록·오버플로 어두운 주황)으로 마킹, 나머지는 회색**(volume→file→sector 역방향 탐색). 열 때 선택 중인 것의 파일이 자동 선택되고(지도=커서 셀, **드릴다운 중=앵커 페이지의 파일**) 지도 커서 이동을 따라간다. 목록 행은 표준 종류 배지(` H ` / ` I ` / ` ∞ ` / ` ǒ ` 색 칩)로 구분. space/enter=첫 섹터로 커서 점프, f/esc=닫기. 하단바에 파일 상세(VFID·유형·섹터/페이지 통계) |
-| `r` | 즉시 새로고침 (증분 — 섹터 테이블과 파일·트래커 페이지의 32B LSA 만 보고 바뀐 것만 다시 읽는다; 틱당 수백 KB. 초기 기동 시 `FILE_TRACKER` 읽기에 실패해 `trackerState == -1` 이었으면 함께 재시도하며, 일부 볼륨의 섹터 테이블 읽기 I/O 오류 시 실패한 볼륨의 직전 상태만 보존한 채 정상 볼륨은 커밋하고 하단 상태줄과 `[!]` 진단에 에러 세부(`errno`)를 알린다. 백그라운드 작업으로 볼륨 목록 배리어가 타임아웃되면 볼륨 재스캔을 예약해 새로고침 완료 직후 자동 실행하고, 재스캔 뒤 `-V` 선택 볼륨이 0개가 되면 종료한다) |
+| `r` | 즉시 새로고침 (증분 — 섹터 테이블과 파일·트래커 페이지의 32B LSA 만 보고 바뀐 것만 다시 읽는다; 틱당 수백 KB. 초기 기동 시 `FILE_TRACKER` 읽기에 실패해 `trackerState == -1` 이었으면 함께 재시도하며, 일부 볼륨의 섹터 테이블 읽기 I/O 오류 시 실패한 볼륨의 직전 상태만 보존한 채 정상 볼륨은 커밋하고(같은 새로고침에서 무효화·재사용된 파일이 보존 볼륨에 가진 섹터는 소유자 미상(`?`)으로 표시) 하단 상태줄과 `[!]` 진단에 에러 세부(`errno`)를 알린다. 백그라운드 작업으로 볼륨 목록 배리어가 타임아웃되면 볼륨 재스캔을 예약해 새로고침 완료 직후 자동 실행하고, 재스캔 뒤 `-V` 선택 볼륨이 0개가 되면 종료한다) |
 | `a` | 자동 새로고침 토글(주기 `--tick=SEC`, 기본 2초) — 라이브 모니터(매 틱 `_vinf` + temp 재스캔 및 `--bufmap` 동기화·삭제 감지; 워커 A OOM 시 자동 중단·상태줄 오류) |
 | `!` | **라이브 무결성 진단 뷰** — 현재 `DiagnosticsEngine` 소견·참고(notes)·서버/디스크/hold 상태·영구 볼륨 inode 교체·FD pin 한계 초과 및 최근 I/O 오류 내역을 스크롤 페이저(`HelpPager`)로 즉시 확인(상단 헤더에 소견 개수 `⚠ N [!]` 실시간 배지 연동) |
 | `m` | 캐시 상주 배경색 토글 — **전 뎁스 적용**: 지도 + 오버레이 섹터·페이지 배경(≥80% 밝은 회색/≥30% 어두운 회색), 페이지 박스는 제목에 `res n/4` 표기 |
@@ -195,7 +197,7 @@ FINDINGS
 
 | 소견 | 의미 |
 |---|---|
-| volume_header_damaged | vinf 에 있는 볼륨의 헤더가 볼륨 헤더가 아님(bad magic, 자기검증 실패, 한 페이지보다 짧음, `nsect_total` 파일 크기 초과, 섹터 테이블 읽기 실패, vinf volid 불일치 또는 중복 volid) — 로그가 10.1 이상 릴리스를 가리킬 때. 그 볼륨은 지도에 없다 |
+| volume_header_damaged | 열려는 볼륨(`vinf`·헤더 체인·임시 볼륨 등)의 헤더가 볼륨 헤더가 아님(bad magic, 자기검증 실패, 한 페이지보다 짧음, `nsect_total` 파일 크기 초과, 섹터 테이블 읽기 실패, `vinf`/체인 volid 불일치 또는 중복 volid) — 로그가 10.1 이상 릴리스를 가리킬 때. 그 볼륨은 지도에 없다 |
 | volume_header_unrecognized | magic 은 CUBRID 볼륨인데 자기검증 실패, 로그에서 릴리스를 못 읽음 — 10.1 미만 구포맷인지 손상인지 가릴 수 없다. 그 볼륨은 지도에 없다 |
 | unknown_owner_sectors | 예약·사용 중인데 소유 파일 미발견(볼륨 메타 영역 제외 — 지도·요약·JSON 모두 동일 정의) — 트래커/페이지 불일치 의심(`>256` 미상 섹터로 pass-1 스윕을 생략한 경우에는 이 소견 대신 아래 `sweep_skipped` note 로 보고하며 종료코드 2 를 내지 않음) |
 | alloc_exceeds_reserved | 라이브 볼륨 스냅샷 시차 — 재실행/새로고침 권고 |

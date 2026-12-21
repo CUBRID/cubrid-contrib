@@ -1,0 +1,44 @@
+volmap — CUBRID volume file mapping viewer
+==========================================
+
+Copyright 2016 CUBRID Corporation
+
+Licensed under the Apache License, Version 2.0 (see LICENSE) — the same license
+as the CUBRID engine and this repository.
+
+유래 / Provenance
+-----------------
+
+1. src/ondisk/storage_ondisk_layout.hpp 는 CUBRID 엔진 소스(src/storage/disk_manager.c,
+   src/storage/file_manager.h, src/storage/file_manager.c, src/storage/slotted_page.h,
+   src/storage/oos_file.hpp)의 온디스크 구조체 정의를 모은 사본입니다.
+   엔진 코드의 사본이므로 원본 저작권 표기(Copyright 2008 Search Solution Corporation,
+   Copyright 2016 CUBRID Corporation, Apache-2.0)를 그대로 유지합니다.
+
+   사본이므로 엔진에서 구조체가 바뀌어도 컴파일 단계에서 드러나지 않습니다.
+   기준 커밋 변경 시 tools/update-headers.sh --check 및 README.md 절차로
+   원본 파일 변경 여부를 확인합니다.
+
+2. third_party/cubrid_headers/ 구성 (기준 커밋은 HEADER_SOURCE.txt 참고):
+   - include/, src/: CUBRID/cubrid 에서 가져온 Apache-2.0 공식 헤더 16개 원본
+   - gen/config.h, gen/version.h: 독립 빌드(Linux x86-64)용 생성 헤더 (원본 아님)
+   - stub/numeric_opfunc.h, stub/sha1.h: 링크 미사용 선언용 최소 스텁 헤더 (원본 아님)
+
+링크 방식 / Linking
+-------------------
+
+빌드 산출물(cub_volmap)의 링크 방식은 빌드 호스트에 따라 다르며, 빌드 끝에
+어느 쪽인지 출력됩니다(직접 확인: ldd cub_volmap).
+
+  완전 정적   glibc-static 이 있을 때. glibc(LGPL-2.1)가 바이너리에 들어가므로,
+              제3자에게 배포할 때는 LGPL-2.1 §6 의 의무가 따릅니다.
+  동적 폴백   glibc-static 이 없을 때. glibc 를 실행 시점에 대상 시스템에서
+              불러오므로 위 의무는 해당하지 않습니다. 대신 빌드 호스트의 glibc
+              이상이 필요합니다.
+
+Third-party
+-----------
+
+third_party/cubrid_headers/ 에 CUBRID 프로젝트의 Apache-2.0 헤더 16개와
+독립 빌드용 생성·스텁 헤더 4개가 포함돼 있습니다. 그 밖의 외부 코드나
+라이브러리는 포함하지 않습니다.

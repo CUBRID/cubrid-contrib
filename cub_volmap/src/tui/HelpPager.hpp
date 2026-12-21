@@ -1,0 +1,38 @@
+/*
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+
+#ifndef CUB_VOLMAP_TUI_HELP_PAGER_HPP_
+#define CUB_VOLMAP_TUI_HELP_PAGER_HPP_
+
+#include <string>
+#include <vector>
+
+namespace cub_volmap
+{
+  /* Interactive scrolling help & diagnostics document viewer. */
+  class HelpPager
+  {
+    public:
+      static void run (bool fileView);
+      static void runLines (const std::vector<std::string> &lines, const char *title);
+
+    private:
+      static void runDoc (const char *const *doc, int nlines, const char *title);
+      static void draw (const char *const *doc, int nlines, int top, int rows, const char *title);
+  };
+} // namespace cub_volmap
+
+#endif // CUB_VOLMAP_TUI_HELP_PAGER_HPP_

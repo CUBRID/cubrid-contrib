@@ -38,6 +38,14 @@ set -eu
 SELF=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$SELF/.." && pwd)
 
+usage() {
+  awk '/^# release\.sh/{p=1} p{if(!/^#/) exit; print}' "$0"
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+
 VERSION=${1:-}
 PUBLISH=0
 ALLOW_DYNAMIC=0
@@ -46,7 +54,7 @@ for a in "$@"; do
   case "$a" in
     --publish) PUBLISH=1 ;;
     --allow-dynamic) ALLOW_DYNAMIC=1 ;;
-    -h|--help) sed -n '17,36p' "$0"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
     *) echo "release: unknown argument: $a" >&2; exit 1 ;;
   esac
 done
@@ -168,6 +176,12 @@ Read-only, zero-lock visualizer and inspector for CUBRID volume files.
 |---|---|
 | \`$(basename "$TARBALL")\` | static Linux x86-64 binary \`cub_volmap\`, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt |
 | \`$(basename "$TARBALL").sha256\` | SHA-256 checksum |
+
+### SHA-256
+
+\`\`\`
+$SHA  $(basename "$TARBALL")
+\`\`\`
 
 \`\`\`sh
 sha256sum -c $(basename "$TARBALL").sha256

@@ -330,12 +330,29 @@ namespace cub_volmap
 
 	const int pgSz = static_cast<int> (vhdr->iopagesize);
 	const bool badPageSize = (pgSz < 4096 || pgSz > 65536 || (pgSz & (pgSz - 1)) != 0);
-	if (vhdr->sect_npgs != kSectNPages || badPageSize || vhdr->nsect_total <= 0
-	    || vhdr->nsect_total > INT32_MAX / kSectNPages || vhdr->stab_npages <= 0 || vhdr->stab_first_page < 0
-	    || vhdr->volid < 0 || vhdr->volid > kMaxVolId)
+	const bool badBasic = (vhdr->sect_npgs != kSectNPages || badPageSize || vhdr->nsect_total <= 0
+			       || vhdr->nsect_total > INT32_MAX / kSectNPages || vhdr->stab_npages <= 0
+			       || vhdr->stab_first_page < 0 || vhdr->volid < 0 || vhdr->volid > kMaxVolId);
+	bool badSysLast = false;
+	if (!badBasic)
+	  {
+	    const int64_t totalPages = static_cast<int64_t> (vhdr->nsect_total) * kSectNPages;
+	    const int64_t stabEnd
+	      = static_cast<int64_t> (vhdr->stab_first_page) + static_cast<int64_t> (vhdr->stab_npages) - 1;
+	    const int64_t sysLast = static_cast<int64_t> (vhdr->sys_lastpage);
+	    badSysLast = (sysLast < 0 || sysLast < stabEnd || sysLast >= totalPages
+			  || (sysLast / kSectNPages) != (stabEnd / kSectNPages));
+	  }
+	if (badBasic || badSysLast)
 	  {
 	    char buf[200];
-	    if (vm.detectedVersion.empty ())
+	    if (badSysLast)
+	      {
+		std::snprintf (buf, sizeof (buf), "header self-check failed (invalid sys_lastpage=%d)",
+			       static_cast<int> (vhdr->sys_lastpage));
+		errOut.cause = vm.detectedVersion.empty () ? SkipCause::Unrecognized : SkipCause::Damaged;
+	      }
+	    else if (vm.detectedVersion.empty ())
 	      {
 		std::snprintf (buf, sizeof (buf),
 			       "header self-check failed (sect_npgs=%d iopagesize=%d) - unsupported format"
@@ -514,9 +531,20 @@ namespace cub_volmap
     writeNsectTotal_ = nsectTotal_;
     writeStabNPages_ = stabNPages_;
     writeStabFirst_ = stabFirst_;
-    sysLastPage_ = (magicAt32 && stabTrusted && vhdr->sys_lastpage >= 0
-		    && static_cast<long> (vhdr->sys_lastpage) < static_cast<long> (nsectTotal_) * kSectNPages)
-		     ? vhdr->sys_lastpage : 0;
+    if (magicAt32 && stabTrusted)
+      {
+	const int64_t totalPages = static_cast<int64_t> (nsectTotal_) * kSectNPages;
+	const int64_t stabEnd = static_cast<int64_t> (stabFirst_) + static_cast<int64_t> (stabNPages_) - 1;
+	const int64_t sysLast = static_cast<int64_t> (vhdr->sys_lastpage);
+	const bool okSysLast = (sysLast >= 0 && sysLast >= stabEnd && sysLast < totalPages
+				&& (sysLast / kSectNPages) == (stabEnd / kSectNPages));
+	sysLastPage_ = okSysLast ? vhdr->sys_lastpage
+				 : ((stabEnd >= 0 && stabEnd < totalPages) ? static_cast<PAGEID> (stabEnd) : 0);
+      }
+    else
+      {
+	sysLastPage_ = 0;
+      }
     purpose_ = (magicAt32
 		&& readRawVolPurpose (reinterpret_cast<const char *> (vhdr))
 		     == static_cast<INT32> (DB_TEMPORARY_DATA_PURPOSE))

@@ -85,7 +85,7 @@ cub_volmap [옵션] <database-name | vinf-path | volume-file>
       --temp-path=DIR  temp 볼륨을 이 디렉터리에서도 찾는다 (기본: cubrid.conf 의 temp_volume_path, 없으면 DB 디렉터리)
       --version        도구 버전과 빌드에 쓰인 엔진 헤더 출처(커밋 해시·버전·경로) 출력
   -h, --help           도움말
-  -o, --output-file=F  파일 저장 (자동 plain; DB 열기·`-V`·탐색·`--deep` 검증 성공 뒤 열므로 오류 종료 시 기존 파일을 비우지 않으며, 쓰기·플러시·닫기 실패 시 종료코드 1)
+  -o, --output-file=F  파일 저장 (자동 plain; DB 열기·`-V`·탐색·`--deep` 검증 성공 뒤 열며, 입력 볼륨·로그·`vinf`·입력 스냅샷 등과 같은 파일(심볼릭/하드 링크 포함)이면 자르지 않고 거부해 오류 종료코드 1. 쓰기·플러시·닫기 실패 시 종료코드 1)
   -i, --interactive    전체화면 브라우저
 ```
 

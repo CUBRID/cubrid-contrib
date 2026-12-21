@@ -15,6 +15,7 @@
  */
 
 #include "app/VolmapApp.hpp"
+#include "core/DatabaseConfig.hpp"
 #include "core/Options.hpp"
 #include "analysis/DiagnosticsEngine.hpp"
 #include "monitor/DiskIoMonitor.hpp"
@@ -29,10 +30,17 @@
 #include "storage/VolumeRepository.hpp"
 #include "tui/InteractiveViewer.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
 #include <memory>
+#include <string>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace cub_volmap
 {
@@ -48,6 +56,163 @@ namespace cub_volmap
 	  }
       }
     };
+
+    struct ProtectedFile
+    {
+      dev_t dev = 0;
+      ino_t ino = 0;
+      std::string path;
+    };
+
+    const ProtectedFile *findProtectedMatch (const struct stat &st, const std::vector<ProtectedFile> &prot) noexcept
+    {
+      for (const auto &pf : prot)
+	{
+	  if (pf.dev == st.st_dev && pf.ino == st.st_ino)
+	    {
+	      return &pf;
+	    }
+	}
+      return nullptr;
+    }
+
+    FILE *openSafeOutputFile (const Options &opts, const VolumeRepository &vols)
+    {
+      std::vector<ProtectedFile> prot;
+      auto addInode = [&prot] (dev_t dev, ino_t ino, const std::string &p) {
+	if (ino != 0)
+	  {
+	    prot.push_back (ProtectedFile{dev, ino, p});
+	  }
+      };
+      auto addPath = [&prot] (const std::string &p) {
+	if (p.empty ())
+	  {
+	    return;
+	  }
+	struct stat st{};
+	if (stat (p.c_str (), &st) == 0)
+	  {
+	    prot.push_back (ProtectedFile{st.st_dev, st.st_ino, p});
+	  }
+      };
+
+      for (int vi = 0; vi < vols.count (); vi++)
+	{
+	  const Volume &v = vols.at (vi);
+	  addInode (v.inodeDev (), v.inodeNum (), v.path ());
+	  addPath (v.path ());
+	}
+      for (const auto &sk : vols.skipped ())
+	{
+	  addPath (sk.path);
+	}
+      addPath (vols.vinfPath ());
+      if (!vols.vinfPath ().empty ())
+	{
+	  std::vector<VinfEntry> entries;
+	  if (DatabaseConfig::readVinfEntries (vols.vinfPath (), entries, true))
+	    {
+	      for (const auto &e : entries)
+		{
+		  addPath (e.path);
+		}
+	    }
+	}
+      addPath (vols.activeLogPath ());
+      if (!vols.baseDir ().empty () && !vols.dbName ().empty ())
+	{
+	  const std::string dirPrefix = (vols.baseDir () == "/") ? "/" : (vols.baseDir () + "/");
+	  const std::string dbBase = dirPrefix + vols.dbName ();
+	  addPath (dbBase + "_vinf");
+	  addPath (dbBase + "_lginf");
+	  addPath (dbBase + "_dwb");
+	  addPath (dbBase + "_bkvinf");
+
+	  const std::string lgarPrefix = vols.dbName () + "_lgar";
+	  DIR *d = opendir (vols.baseDir ().c_str ());
+	  if (d != nullptr)
+	    {
+	      struct dirent *de = nullptr;
+	      while ((de = readdir (d)) != nullptr)
+		{
+		  if (std::strncmp (de->d_name, lgarPrefix.c_str (), lgarPrefix.size ()) == 0)
+		    {
+		      addPath (dirPrefix + de->d_name);
+		    }
+		}
+	      closedir (d);
+	    }
+	}
+      addPath (opts.dbArg);
+      addPath (opts.bufmapPath);
+      const char *envDbs = std::getenv ("CUBRID_DATABASES");
+      if (envDbs != nullptr && envDbs[0] != '\0')
+	{
+	  addPath (std::string (envDbs) + "/databases.txt");
+	}
+      const char *envCub = std::getenv ("CUBRID");
+      if (envCub != nullptr && envCub[0] != '\0')
+	{
+	  addPath (std::string (envCub) + "/databases/databases.txt");
+	}
+
+      struct stat preSt{};
+      if (stat (opts.outputFile.c_str (), &preSt) == 0)
+	{
+	  const ProtectedFile *hit = findProtectedMatch (preSt, prot);
+	  if (hit != nullptr)
+	    {
+	      std::fprintf (stderr, "volmap: refusing to overwrite input/database file '%s' (same file as '%s')\n",
+			    opts.outputFile.c_str (), hit->path.c_str ());
+	      return nullptr;
+	    }
+	}
+
+      /* Open without O_TRUNC and re-verify (dev, ino) on the open fd before truncating. */
+      const int fd = open (opts.outputFile.c_str (), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+      if (fd < 0)
+	{
+	  std::fprintf (stderr, "volmap: cannot open output file %s: %s\n", opts.outputFile.c_str (),
+			std::strerror (errno));
+	  return nullptr;
+	}
+      struct stat outSt{};
+      if (fstat (fd, &outSt) != 0)
+	{
+	  const int err = errno;
+	  close (fd);
+	  std::fprintf (stderr, "volmap: cannot stat output file %s: %s\n", opts.outputFile.c_str (),
+			std::strerror (err));
+	  return nullptr;
+	}
+      const ProtectedFile *hit = findProtectedMatch (outSt, prot);
+      if (hit != nullptr)
+	{
+	  close (fd);
+	  std::fprintf (stderr, "volmap: refusing to overwrite input/database file '%s' (same file as '%s')\n",
+			opts.outputFile.c_str (), hit->path.c_str ());
+	  return nullptr;
+	}
+      if (S_ISREG (outSt.st_mode) && ftruncate (fd, 0) != 0)
+	{
+	  const int err = errno;
+	  close (fd);
+	  std::fprintf (stderr, "volmap: cannot truncate output file %s: %s\n", opts.outputFile.c_str (),
+			std::strerror (err));
+	  return nullptr;
+	}
+      FILE *fp = fdopen (fd, "w");
+      if (fp == nullptr)
+	{
+	  const int err = errno;
+	  close (fd);
+	  std::fprintf (stderr, "volmap: cannot open output file %s: %s\n", opts.outputFile.c_str (),
+			std::strerror (err));
+	  return nullptr;
+	}
+      return fp;
+    }
   } // namespace
 
   int VolmapApp::run (int argc, char **argv)
@@ -234,10 +399,9 @@ namespace cub_volmap
     FILE *outfp = stdout;
     if (!opts.interactive && !opts.outputFile.empty ())
       {
-	outfp = std::fopen (opts.outputFile.c_str (), "w");
+	outfp = openSafeOutputFile (opts, vols);
 	if (outfp == nullptr)
 	  {
-	    std::fprintf (stderr, "volmap: cannot open output file %s\n", opts.outputFile.c_str ());
 	    return EXIT_FAILURE;
 	  }
 	outGuard.reset (outfp);

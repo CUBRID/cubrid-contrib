@@ -1176,6 +1176,7 @@ namespace cub_volmap
     const int prv = userAreaOffset ();
     int okCount = 0;
     bool anyIoErr = false;
+    bool anySkipped = false;
     for (int vi = 0; vi < vols_.count (); vi++)
       {
 	if (isStopped ())
@@ -1194,6 +1195,7 @@ namespace cub_volmap
 	  {
 	    vol.preserveReadIntoWrite ();
 	    vol.setRefreshSkipped (true);
+	    anySkipped = true;
 	    okCount++;
 	    continue;
 	  }
@@ -1208,6 +1210,7 @@ namespace cub_volmap
 	      }
 	    vol.preserveReadIntoWrite ();
 	    vol.setRefreshSkipped (true);
+	    anySkipped = true;
 	    anyIoErr = true;
 	    continue;
 	  }
@@ -1228,6 +1231,28 @@ namespace cub_volmap
 	if (!vol.refreshSkipped ())
 	  {
 	    vol.write ().resetForRefresh ();
+	  }
+      }
+    if (anySkipped)
+      {
+	const int curFiles = files_.writeCount ();
+	for (int vi = 0; vi < vols_.count (); vi++)
+	  {
+	    Volume &sv = vols_.at (vi);
+	    if (!sv.refreshSkipped ())
+	      {
+		continue;
+	      }
+	    auto &w = sv.write ();
+	    const DKNSECTS ns = sv.writeNSectTotal ();
+	    for (DKNSECTS s = 0; s < ns; s++)
+	      {
+		const int ow = w.owner[static_cast<size_t> (s)];
+		if (ow >= 0 && (ow >= curFiles || files_.writeAt (ow).isTombstone ()))
+		  {
+		    w.owner[static_cast<size_t> (s)] = -1;
+		  }
+	      }
 	  }
       }
 
@@ -1275,6 +1300,34 @@ namespace cub_volmap
 	    trackerState_.store (1, std::memory_order_release);
 	  }
       }
+
+    auto clearSkippedOwners = [&] (int fi) {
+      if (!anySkipped || fi < 0)
+	{
+	  return;
+	}
+      for (int vi = 0; vi < vols_.count (); vi++)
+	{
+	  Volume &sv = vols_.at (vi);
+	  if (!sv.refreshSkipped ())
+	    {
+	      continue;
+	    }
+	  auto &w = sv.write ();
+	  const DKNSECTS ns = sv.writeNSectTotal ();
+	  for (DKNSECTS s = 0; s < ns; s++)
+	    {
+	      if (w.owner[static_cast<size_t> (s)] == fi)
+		{
+		  w.owner[static_cast<size_t> (s)] = -1;
+		}
+	    }
+	}
+    };
+    auto invalidateFile = [&] (int fi) {
+      clearSkippedOwners (fi);
+      files_.writeInvalidate (fi);
+    };
 
     auto reapplySects = [&] (FileEntry &f, int fi, bool invalidateIfEmpty, bool onlySkippedVols = false) {
       f.allocPages = 0;
@@ -1335,7 +1388,7 @@ namespace cub_volmap
 	}
       if (invalidateIfEmpty && f.sectorsSeen == 0 && f.nSectorTotal > 0)
 	{
-	  files_.writeInvalidate (fi);
+	  invalidateFile (fi);
 	}
     };
 
@@ -1353,7 +1406,7 @@ namespace cub_volmap
 	Volume *vol = vols_.findByVolId (f.vfid.volid);
 	if (vol == nullptr)
 	  {
-	    files_.writeInvalidate (fi);
+	    invalidateFile (fi);
 	    continue;
 	  }
 	if (vol->refreshSkipped ())
@@ -1365,7 +1418,7 @@ namespace cub_volmap
 	const DKNSECTS hdrSect = f.vfid.fileid / kSectNPages;
 	if (hdrSect >= 0 && hdrSect < vol->writeNSectTotal () && !vol->write ().stab[static_cast<size_t> (hdrSect)])
 	  {
-	    files_.writeInvalidate (fi);
+	    invalidateFile (fi);
 	    continue;
 	  }
 
@@ -1387,13 +1440,13 @@ namespace cub_volmap
 
 	if (!vol->readIoPage (f.vfid.fileid, iopage.data ()))
 	  {
-	    files_.writeInvalidate (fi);
+	    invalidateFile (fi);
 	    continue;
 	  }
 	const auto *fhead = reinterpret_cast<const FILE_HEADER *> (iopage.data () + prv);
 	if (fhead->self.fileid != f.vfid.fileid || fhead->self.volid != f.vfid.volid)
 	  {
-	    files_.writeInvalidate (fi);
+	    invalidateFile (fi);
 	    continue;
 	  }
 	const OID newClassOid = FileEntry::extractClassOid (*fhead);
@@ -1407,9 +1460,10 @@ namespace cub_volmap
 	    if (rawType < static_cast<INT32> (FILE_TRACKER) || rawType >= static_cast<INT32> (FILE_LAST)
 		|| fhead->n_sector_total <= 0 || fhead->n_page_total < 0)
 	      {
-		files_.writeInvalidate (fi);
+		invalidateFile (fi);
 		continue;
 	      }
+	    clearSkippedOwners (fi);
 	    const bool justTracked = (trackerState () == 1 && f.trkSeen == trkGen_ && f.tracked != 0);
 	    const unsigned char savedTracked = f.tracked;
 	    const unsigned savedTrkSeen = f.trkSeen;

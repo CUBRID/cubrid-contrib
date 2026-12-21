@@ -431,9 +431,10 @@ namespace cub_volmap
 	    std::string nm = FormatUtil::basenameOf (!givenHdr.volFullname.empty () ? givenHdr.volFullname.c_str ()
 										     : resolved.path.c_str ());
 	    bool tracedVol0 = false;
+	    std::string cand0;
 	    if (stripTrailingVolExt (nm))
 	      {
-		const std::string cand0 = (baseDir_ == "/") ? ("/" + nm) : (baseDir_ + "/" + nm);
+		cand0 = (baseDir_ == "/") ? ("/" + nm) : (baseDir_ + "/" + nm);
 		VolumeChainHeader cand0Hdr;
 		if (VolumeLayoutDetector::readChainHeaderFromFile (cand0, cand0Hdr) && cand0Hdr.valid
 		    && cand0Hdr.volid == 0 && dryWalkReachesTarget (cand0, cand0Hdr, baseDir_, resolved.path))
@@ -448,6 +449,9 @@ namespace cub_volmap
 		singleVolumeMode = true;
 		singleVolumeMode_ = true;
 		chainNotes_.push_back ("single volume (vol 0 not found)");
+		skipped_.push_back (SkippedVolume{cand0.empty () ? std::string ("(vol 0)") : cand0, 0,
+						  SkipCause::Unreadable, "vol 0 not found (single volume mode)",
+						  false, {}});
 	      }
 	  }
 
@@ -535,6 +539,9 @@ namespace cub_volmap
 		if (storedNext.empty ())
 		  {
 		    chainNotes_.push_back ("chain broken at vol " + std::to_string (nextId) + ": (empty header path)");
+		    skipped_.push_back (SkippedVolume{"(empty header path)", static_cast<int> (nextId),
+						      SkipCause::Unreadable,
+						      "chain broken: empty next volume path in header", false, {}});
 		    break;
 		  }
 		std::string nextPath;
@@ -542,6 +549,8 @@ namespace cub_volmap
 		if (!resolveChainTarget (storedNext, baseDir_, relocated, nextPath, usedFb))
 		  {
 		    chainNotes_.push_back ("chain broken at vol " + std::to_string (nextId) + ": " + storedNext);
+		    skipped_.push_back (SkippedVolume{storedNext, static_cast<int> (nextId), SkipCause::Unreadable,
+						      "chain broken: volume file not found", false, {}});
 		    break;
 		  }
 		if (usedFb)
@@ -554,6 +563,10 @@ namespace cub_volmap
 		  {
 		    chainNotes_.push_back ("chain broken at vol " + std::to_string (nextId) + ": " + nextPath
 					   + (nerr.message.empty () ? "" : (" (" + nerr.message + ")")));
+		    skipped_.push_back (SkippedVolume{nextPath, static_cast<int> (nextId), nerr.cause,
+						      nerr.message.empty () ? "cannot open chained volume"
+									    : nerr.message,
+						      false, {}});
 		    break;
 		  }
 		seenVols.push_back (nextId);

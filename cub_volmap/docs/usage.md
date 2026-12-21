@@ -216,9 +216,9 @@ FINDINGS
 | sweep_skipped | 소유자 미상 섹터가 256개를 넘어 pass-1 스윕을 생략함 — `--full-sweep` 재실행 안내 (종료 코드 비반영) |
 | unsupported_volume_version | `-V` 로 선택된 볼륨 중 지원 범위 밖 버전을 근접 스펙으로 연 경우(`detected_version`·`applied_spec`·`message` 기록, 종료코드 `3`) |
 
-열지 못한 볼륨은 소견과 별도로 지도 아래 `SKIPPED VOLUMES` 에 이유와 함께 나열한다(`--check` 와 무관).
-헤더 손상은 소견(`volume_header_damaged`, `--check` 지정 시 종료코드 2 · 미지정 시 `skipped_volumes` 로 종료코드 3)이고, 파일을 열 수 없는 경우(권한, 파일 없음)는 보고가
-불완전하다는 뜻으로 종료코드 3 을 낸다. 둘이 겹치면 2 가 나오므로 종료 코드만으로는 불완전한지 알 수 없다 —
+열지 못한 볼륨은 소견과 별도로 지도 아래 `SKIPPED VOLUMES` 에 이유와 함께 나열한다(`--check` 와 무관; vinf 없이 열 때 발생한 체인 끊김 `chain broken` 과 볼륨 0 누락 `single volume` 도 같은 목록에 기록한다).
+헤더 손상은 소견(`volume_header_damaged`, `--check` 지정 시 종료코드 2 · 미지정 시 `skipped_volumes` 로 종료코드 3)이고, 파일을 열 수 없는 경우(권한, 파일 없음, 체인 끊김)는 보고가
+불완전하다는 뜻으로 종료코드 3 을 낸다(`-V` 로 열린 볼륨만 선택하면 제외). 둘이 겹치면 2 가 나오므로 종료 코드만으로는 불완전한지 알 수 없다 —
 자동화에서는 JSON 의 `skipped_volumes` 가 비어 있는지로 보고가 완전한지 판단한다.
 
 **지원 범위 밖 버전 (10.0 이하·11.5 초과·중간 미등록 버전)**: 볼륨이나 `_lgat` 에서 버전을 판별할 수 있으면 거부하지 않고 지원 목록(`src/storage/VolumeLayout.cpp` 의 `kSupportedVersions[]`)에서 가장 가까운 스펙으로 열어 보여 준다:
@@ -251,13 +251,13 @@ JSON 최상위에는 정수 필드 `"schema_version": 1` 이 포함된다.
 | `server` | object | `{state, pid, registered, up_sec, log_lock_pid}` |
 | `maintenance` | object\|null | 실행 중인 유틸리티 `{utility, pid, elapsed_sec}` 또는 `null` |
 | `disk` | object\|null | `{device, busy_pct, mb_s, server_mb_s}` 또는 `null` |
-| `chain_notes` | array | vinf 없이 볼륨 파일 직접 열기 시 헤더 체인 안내(`basename fallback`·`chain broken`·`single volume`) 문자열 배열 |
+| `chain_notes` | array | vinf 없이 볼륨 파일 직접 열기 시 헤더 체인 안내(`basename fallback`·`chain broken`·`single volume`) 문자열 배열 (`chain broken`·`single volume` 은 `skipped_volumes` 에도 함께 기록) |
 | `bufmap` | object (선택) | `--bufmap` 시 `{snapshot_epoch, num_buffers, resident, dirty, log_append_lsa, log_flushed_lsa, log_eof_lsa, oldest_dirty_lsa}` |
 | `volumes` | array | 볼륨별 통계 (`volid`, `path`, `purpose`=`permanent`\|`temporary`, `iopagesize`, `storage_format`, `stab_trusted`, `sectors_total`, `sectors_reserved`, `pages_allocated`, `owner_switches`, `unknown_sectors`, `tde_pages_probed`, `idle_pages`, `idle_pct`, `fragmentation_pct`, `media_rotational`, `buffered_pages`, `unflushed_pages`, `flushing_pages`, `buffered_freed_pages`; `stab_trusted` 가 `false` 면 `sectors_reserved`·`unknown_sectors`·`idle_pages`·`idle_pct`·`fragmentation_pct` 는 `null`) |
 | `files` | array | 파일별 통계 (`vfid`, `type`, `class`, `index`, `pages_total`, `pages_user`, `pages_free`, `pages_ftab`, `sectors`, `alloc_pages`, `tracked`: `true`\|`"deleted"`\|`false`\|`null`) |
 | `by_kind` | object | 파일 종류별 집계 (`data`, `index`, `catalog`, `system`, `temp`) |
 | `compaction_priority` | array | 영구 볼륨 대상 단편화·정비 우선순위 후보 목록 (임시 볼륨 제외) |
-| `skipped_volumes` | array | 열지 못한 볼륨 목록 (`listed_volid`, `path`, `damaged`, `cause`, `reason`) |
+| `skipped_volumes` | array | 열지 못한 볼륨 목록 (`listed_volid`, `path`, `damaged`, `cause`, `reason`; vinf 없는 체인 끊김·볼륨 0 누락 포함) |
 | `findings` | array | 진단 소견 객체 배열 (`finding` 키로 구분) |
 | `notes` | array | 정보성·범위 참고 항목 배열 (`note` 키로 구분, 예: `tde_encrypted_pages`, `sweep_skipped`, `unsupported_volume_version` — `unsupported_volume_version` 만 종료코드 `3`) |
 

@@ -134,7 +134,7 @@ namespace cub_volmap
       }
     const size_t wantResPages = static_cast<size_t> (vol.totalPages ());
     if (opts_.residency && !vol.residency ().untrusted
-        && (!vol.residency ().available () || vol.residency ().respg.size () != wantResPages))
+        && (!vol.residency ().available () || vol.residency ().pageCount != wantResPages))
       {
 	if (workers.isStarted ())
 	  {
@@ -610,8 +610,17 @@ namespace cub_volmap
 	if (io_.isBusy ())
 	  {
 	    char ib[128];
-	    std::snprintf (ib, sizeof (ib), "  \033[33mdisk %s busy %.0f%%%s\033[0;1m", io_.deviceName ().c_str (),
-	                   io_.utilPct (), discovery_.isScanActive () ? " - scanning slowly" : "");
+	    if (io_.hasSample ())
+	      {
+		std::snprintf (ib, sizeof (ib), "  \033[33mdisk %s busy %.0f%%%s\033[0;1m",
+			       io_.deviceName ().c_str (), io_.utilPct (),
+			       discovery_.isScanActive () ? " - scanning slowly" : "");
+	      }
+	    else
+	      {
+		std::snprintf (ib, sizeof (ib), "  \033[33mserver %.1f MB/s busy%s\033[0;1m",
+			       io_.serverMbPerSec (), discovery_.isScanActive () ? " - scanning slowly" : "");
+	      }
 	    scanmsg += ib;
 	  }
       }
@@ -1096,7 +1105,7 @@ namespace cub_volmap
 		const long pg9 = sect1 * kSectNPages;
 		for (int c9 = 0; c9 < kSectNPages; c9++)
 		  {
-		    resn += (vol.residency ().respg[static_cast<size_t> (pg9 + c9)] > 0) ? 1 : 0;
+		    resn += (vol.residency ().pageRes (static_cast<size_t> (pg9 + c9)) > 0) ? 1 : 0;
 		  }
 		char rb[32];
 		std::snprintf (rb, sizeof (rb), "\nres %d/64", resn);
@@ -2598,7 +2607,7 @@ namespace cub_volmap
     const bool busy = io_.isBusy ();
     try
       {
-	(void)discovery_.stepProgressive (busy ? 512 : 8192, idle && !busy, false, busy);
+	(void)discovery_.stepProgressive (busy ? 128 : 1024, idle && !busy, false, busy);
       }
     catch (const std::bad_alloc &)
       {
@@ -3084,7 +3093,7 @@ namespace cub_volmap
     nextAutoRefresh_ = startNow + std::chrono::seconds (opts_.tickSec);
     lastKeyTime_ = startNow;
 
-    WorkerPool workers (vols_, discovery_, io_, hold_, refreshGen_);
+    WorkerPool workers (vols_, discovery_, io_, hold_, refreshGen_, opts_.ioLimitMbS);
     (void)workers.start ();
 
     for (;;)

@@ -1066,6 +1066,11 @@ namespace cub_volmap
     fdCache_.setPinned (true);
     for (auto &v : vols_)
       {
+	if (v->isTempPurpose ())
+	  {
+	    fdCache_.release (*v);
+	    continue;
+	  }
 	(void) v->fd ();
       }
   }

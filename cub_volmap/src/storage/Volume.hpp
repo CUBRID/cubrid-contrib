@@ -48,12 +48,83 @@ namespace cub_volmap
 
   struct ResidencyData
   {
-    std::vector<unsigned char> respg;    // DB page -> resident OS-subpage count
-    std::vector<unsigned int> resPrefix; // prefix sums of respg (npages + 1)
+    /* Compact residency storage: 4-bit packed per DB page (2 pages/byte when sub <= 15,
+     * else 1 byte/page) + sector-level uint64_t prefix sums (~40MB for a 1TB 16KB-page volume). */
+    std::vector<unsigned char> respg;
+    std::vector<uint64_t> resSectPrefix; // prefix sums per sector (nsect + 1)
+    size_t pageCount = 0;
     long resTotal = 0;
+    bool packed4 = false;
     bool untrusted = false;
 
-    bool available () const noexcept { return !respg.empty (); }
+    bool available () const noexcept { return pageCount > 0 && !respg.empty (); }
+    void clear () noexcept
+    {
+      respg.clear ();
+      resSectPrefix.clear ();
+      pageCount = 0;
+      resTotal = 0;
+      packed4 = false;
+    }
+    int pageRes (size_t pg) const noexcept
+    {
+      if (pg >= pageCount || respg.empty ())
+	{
+	  return 0;
+	}
+      if (packed4)
+	{
+	  const unsigned char b = respg[pg >> 1];
+	  return ((pg & 1) == 0) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+	}
+      return static_cast<int> (respg[pg]);
+    }
+    uint64_t rangeRes (size_t p0, size_t pe) const noexcept
+    {
+      if (pe > pageCount)
+	{
+	  pe = pageCount;
+	}
+      if (p0 >= pe || respg.empty ())
+	{
+	  return 0;
+	}
+      const size_t s0 = p0 / static_cast<size_t> (kSectNPages);
+      const size_t s1 = pe / static_cast<size_t> (kSectNPages);
+      if (resSectPrefix.empty () || s0 == s1)
+	{
+	  uint64_t sum = 0;
+	  for (size_t p = p0; p < pe; p++)
+	    {
+	      sum += static_cast<uint64_t> (pageRes (p));
+	    }
+	  return sum;
+	}
+      uint64_t sum = 0;
+      size_t cur = p0;
+      const size_t rem0 = cur % static_cast<size_t> (kSectNPages);
+      size_t fullStartSect = s0;
+      if (rem0 != 0)
+	{
+	  const size_t end0 = (s0 + 1) * static_cast<size_t> (kSectNPages);
+	  while (cur < end0 && cur < pe)
+	    {
+	      sum += static_cast<uint64_t> (pageRes (cur++));
+	    }
+	  fullStartSect = s0 + 1;
+	}
+      const size_t fullEndSect = pe / static_cast<size_t> (kSectNPages);
+      if (fullEndSect > fullStartSect && fullEndSect < resSectPrefix.size ())
+	{
+	  sum += resSectPrefix[fullEndSect] - resSectPrefix[fullStartSect];
+	  cur = fullEndSect * static_cast<size_t> (kSectNPages);
+	}
+      while (cur < pe)
+	{
+	  sum += static_cast<uint64_t> (pageRes (cur++));
+	}
+      return sum;
+    }
   };
 
   struct VolumeBufmapData

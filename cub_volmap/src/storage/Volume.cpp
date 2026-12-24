@@ -265,11 +265,9 @@ namespace cub_volmap
 	stabNPages_ = writeStabNPages_;
 	stabFirst_ = writeStabFirst_;
 	const size_t wantPages = static_cast<size_t> (totalPages ());
-	if (residency_.available () && residency_.respg.size () != wantPages)
+	if (residency_.available () && residency_.pageCount != wantPages)
 	  {
-	    residency_.respg.clear ();
-	    residency_.resPrefix.clear ();
-	    residency_.resTotal = 0;
+	    residency_.clear ();
 	  }
 	if (bufmap_.available () && bufmap_.bufpg.size () != wantPages)
 	  {
@@ -652,12 +650,15 @@ namespace cub_volmap
 
   bool Volume::sampleResidency (ResidencyData &out)
   {
-    const size_t npages = static_cast<size_t> (nsectTotal_) * kSectNPages;
+    static constexpr size_t kMincoreChunkSects = 256;
+    const size_t nsect = static_cast<size_t> (nsectTotal_);
+    const size_t npages = nsect * kSectNPages;
+    const size_t sectBytes = static_cast<size_t> (kSectNPages) * static_cast<size_t> (iopagesize_);
     const size_t len = npages * static_cast<size_t> (iopagesize_);
     const long sysPg = sysconf (_SC_PAGESIZE);
     const size_t osPageSz = (sysPg > 0) ? static_cast<size_t> (sysPg) : 4096;
-    const size_t osPages = (len + osPageSz - 1) / osPageSz;
     const int sub = iopagesize_ / 4096;
+    const bool packed4 = (sub <= 15);
 
     if (!mincoreTrusted ())
       {
@@ -676,52 +677,107 @@ namespace cub_volmap
       {
 	return false;
       }
-    void *base = mmap (nullptr, len, PROT_READ, MAP_SHARED, mapFd, 0);
-    if (localFd >= 0)
-      {
-	close (localFd);
-      }
-    if (base == MAP_FAILED)
-      {
-	return false;
-      }
 
+    void *base = MAP_FAILED;
+    size_t mappedLen = 0;
     try
       {
-	std::vector<unsigned char> vec (osPages);
-	if (mincore (base, len, vec.data ()) != 0)
-	  {
-	    munmap (base, len);
-	    return false;
-	  }
-	munmap (base, len);
-	base = MAP_FAILED;
-
-	out.respg.resize (npages);
-	out.resPrefix.resize (npages + 1);
+	const size_t resBytes = packed4 ? ((npages + 1) / 2) : npages;
+	out.respg.assign (resBytes, 0);
+	out.resSectPrefix.assign (nsect + 1, 0);
+	out.pageCount = npages;
+	out.packed4 = packed4;
 	out.resTotal = 0;
 	out.untrusted = false;
-	out.resPrefix[0] = 0;
 
-	for (size_t p = 0; p < npages; p++)
+	std::vector<unsigned char> vec;
+	for (size_t s0 = 0; s0 < nsect; s0 += kMincoreChunkSects)
 	  {
-	    int cnt = 0;
-	    const size_t pgOff = p * static_cast<size_t> (iopagesize_);
-	    for (int i = 0; i < sub; i++)
+	    const size_t chunkSects = std::min (kMincoreChunkSects, nsect - s0);
+	    const size_t chunkOff = s0 * sectBytes;
+	    const size_t chunkLen = chunkSects * sectBytes;
+	    if (chunkOff >= len || chunkLen == 0)
 	      {
-		const size_t idx = (pgOff + static_cast<size_t> (i) * 4096) / osPageSz;
-		cnt += vec[idx] & 1;
+		break;
 	      }
-	    out.respg[p] = static_cast<unsigned char> (cnt);
-	    out.resTotal += cnt;
-	    out.resPrefix[p + 1] = out.resPrefix[p] + static_cast<unsigned int> (cnt);
+	    const size_t chunkOsPages = (chunkLen + osPageSz - 1) / osPageSz;
+	    base = mmap (nullptr, chunkLen, PROT_READ, MAP_SHARED, mapFd, static_cast<off_t> (chunkOff));
+	    if (base == MAP_FAILED)
+	      {
+		if (localFd >= 0)
+		  {
+		    close (localFd);
+		  }
+		out = ResidencyData{};
+		return false;
+	      }
+	    mappedLen = chunkLen;
+	    vec.resize (chunkOsPages);
+	    if (mincore (base, chunkLen, vec.data ()) != 0)
+	      {
+		munmap (base, mappedLen);
+		base = MAP_FAILED;
+		if (localFd >= 0)
+		  {
+		    close (localFd);
+		  }
+		out = ResidencyData{};
+		return false;
+	      }
+	    munmap (base, mappedLen);
+	    base = MAP_FAILED;
+	    mappedLen = 0;
+
+	    for (size_t cs = 0; cs < chunkSects; cs++)
+	      {
+		const size_t sec = s0 + cs;
+		uint64_t sectSum = 0;
+		for (int ip = 0; ip < kSectNPages; ip++)
+		  {
+		    const size_t p = sec * static_cast<size_t> (kSectNPages) + static_cast<size_t> (ip);
+		    const size_t relOff = (cs * static_cast<size_t> (kSectNPages) + static_cast<size_t> (ip))
+					  * static_cast<size_t> (iopagesize_);
+		    int cnt = 0;
+		    for (int i = 0; i < sub; i++)
+		      {
+			const size_t idx = (relOff + static_cast<size_t> (i) * 4096) / osPageSz;
+			cnt += vec[idx] & 1;
+		      }
+		    if (packed4)
+		      {
+			if ((p & 1) == 0)
+			  {
+			    out.respg[p >> 1] = static_cast<unsigned char> (cnt & 0x0F);
+			  }
+			else
+			  {
+			    out.respg[p >> 1] |= static_cast<unsigned char> ((cnt & 0x0F) << 4);
+			  }
+		      }
+		    else
+		      {
+			out.respg[p] = static_cast<unsigned char> (cnt);
+		      }
+		    sectSum += static_cast<uint64_t> (cnt);
+		  }
+		out.resTotal += static_cast<long> (sectSum);
+		out.resSectPrefix[sec + 1] = out.resSectPrefix[sec] + sectSum;
+	      }
+	  }
+	if (localFd >= 0)
+	  {
+	    close (localFd);
 	  }
       }
     catch (const std::bad_alloc &)
       {
 	if (base != MAP_FAILED)
 	  {
-	    munmap (base, len);
+	    munmap (base, mappedLen);
+	  }
+	if (localFd >= 0)
+	  {
+	    close (localFd);
 	  }
 	out = ResidencyData{};
 	return false;
@@ -856,11 +912,9 @@ namespace cub_volmap
 	stabNPages_ = writeStabNPages_;
 	stabFirst_ = writeStabFirst_;
 	const size_t wantPages = static_cast<size_t> (totalPages ());
-	if (residency_.available () && residency_.respg.size () != wantPages)
+	if (residency_.available () && residency_.pageCount != wantPages)
 	  {
-	    residency_.respg.clear ();
-	    residency_.resPrefix.clear ();
-	    residency_.resTotal = 0;
+	    residency_.clear ();
 	  }
 	if (bufmap_.available () && bufmap_.bufpg.size () != wantPages)
 	  {

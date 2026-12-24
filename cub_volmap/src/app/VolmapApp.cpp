@@ -32,6 +32,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,15 @@ namespace cub_volmap
 {
   namespace
   {
+    std::atomic<bool> gDeepStop{false};
+    volatile sig_atomic_t gDeepStopSig = 0;
+
+    void onDeepStopSignal (int sig) noexcept
+    {
+      gDeepStopSig = sig;
+      gDeepStop.store (true, std::memory_order_relaxed);
+    }
+
     struct FileCloser
     {
       void operator() (FILE *fp) const noexcept
@@ -972,7 +982,22 @@ namespace cub_volmap
 		  {
 		    return EXIT_FAILURE;
 		  }
-		DeepScanner::scan (vols, opts.volFilter);
+		gDeepStop.store (false, std::memory_order_relaxed);
+		gDeepStopSig = 0;
+		struct sigaction sa{}, oldInt{}, oldTerm{};
+		sa.sa_handler = onDeepStopSignal;
+		sigemptyset (&sa.sa_mask);
+		(void) sigaction (SIGINT, &sa, &oldInt);
+		(void) sigaction (SIGTERM, &sa, &oldTerm);
+		const bool deepDone = DeepScanner::scan (vols, opts.volFilter, opts.ioLimitMbS, &io,
+							 proc.snapshot ().serverPid, &gDeepStop);
+		(void) sigaction (SIGINT, &oldInt, nullptr);
+		(void) sigaction (SIGTERM, &oldTerm, nullptr);
+		if (!deepDone)
+		  {
+		    std::fprintf (stderr, "volmap: --deep scan interrupted\n");
+		    return (gDeepStopSig == SIGTERM) ? 143 : 130;
+		  }
 	      }
 	  }
       }

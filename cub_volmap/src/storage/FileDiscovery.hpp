@@ -24,6 +24,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/DatabaseConfig.hpp"
+#include "core/IoThrottle.hpp"
 #include "ondisk/CubridHeaders.hpp"
 #include "storage/FileRegistry.hpp"
 #include "storage/VolumeRepository.hpp"
@@ -45,10 +47,12 @@ namespace cub_volmap
 
       /* Perform one bounded scan slice (runs tracker lazily on first slice, then probes).
        * Returns true when the entire progressive scan is complete. */
-      bool stepProgressive (long budget, bool userIdle, bool workerThreadsActive, bool ioBusy = false);
+      bool stepProgressive (long budget, bool userIdle, bool workerThreadsActive, bool ioBusy = false,
+			    IoThrottle *throttle = nullptr);
       void publishScanSlice () noexcept { scanSliceGen_.fetch_add (1, std::memory_order_release); }
       void finishScan () noexcept
       {
+	captureRefreshSnap ();
 	scanActive_.store (false, std::memory_order_release);
 	scanSliceGen_.fetch_add (1, std::memory_order_release);
       }
@@ -146,7 +150,7 @@ namespace cub_volmap
       bool walkExtdata (Volume &vol, const char *iopage, int offset, bool isPartial, int fileIdx,
 			bool skipPreserved = false);
       int tryFileHeader (Volume &vol, PAGEID pageid, const char *iopage);
-      void probeSector (Volume &vol, DKNSECTS sect, char *iopage, int npages);
+      void probeSector (Volume &vol, DKNSECTS sect, char *iopage, int npages, IoThrottle *throttle = nullptr);
 
       bool locateTracker (VPID &firstOut, std::string &whyOut);
       int walkTracker (const VPID &first, std::string &whyOut);
@@ -158,6 +162,25 @@ namespace cub_volmap
       void recordDupSector (INT16 volid, DKNSECTS sect) noexcept;
       void publishDupStats ();
       void publishIoFail (INT16 volid, int err);
+      struct VolStatSig
+      {
+	INT16 volid = -1;
+	uint64_t instanceId = 0;
+	DKNSECTS nSectTotal = 0;
+	int64_t size = 0;
+	int64_t mtimeSec = 0;
+	int64_t mtimeNsec = 0;
+
+	bool operator== (const VolStatSig &o) const noexcept
+	{
+	  return volid == o.volid && instanceId == o.instanceId && nSectTotal == o.nSectTotal
+		 && size == o.size && mtimeSec == o.mtimeSec && mtimeNsec == o.mtimeNsec;
+	}
+      };
+      bool captureVolSigs (std::vector<VolStatSig> &out, bool &hasTempOut) const;
+      std::string resolveLgatPath () const;
+      void captureRefreshSnap (bool hadSkipped = false);
+      bool tryGlobalRefreshShortCircuit ();
 
       VolumeRepository &vols_;
       FileRegistry &files_;
@@ -209,6 +232,12 @@ namespace cub_volmap
       long writeDupSectorClaims_ = 0;
       INT16 writeFirstDupVol_ = -1;
       DKNSECTS writeFirstDupSect_ = -1;
+
+      /* Global refresh short-circuit snapshot (_lgat LSA + volume stat signatures). */
+      bool hasPrevRefreshSnap_ = false;
+      bool prevHadSkipped_ = false;
+      ActiveLogLsaSnapshot prevLogLsa_;
+      std::vector<VolStatSig> prevVolSig_;
   };
 } // namespace cub_volmap
 

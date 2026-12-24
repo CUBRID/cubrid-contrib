@@ -41,6 +41,7 @@ namespace cub_volmap
       OPT_WARN_IDLE,
       OPT_TEMP_PATH,
       OPT_NO_TRACKER,
+      OPT_IO_LIMIT,
       OPT_VERSION
     };
 
@@ -196,6 +197,7 @@ namespace cub_volmap
       "      --check              append an integrity findings report (exit 2 on any finding)\n"
       "      --format=json        machine-readable output (volumes, files, findings, schema_version)\n"
       "      --deep               full scan: record density + forwarding ratio\n"
+      "      --io-limit=MB/S      self read-rate cap for --deep and TUI scan (default 0 = unlimited)\n"
       "      --full-sweep         probe every page of every unowned sector (by default only when\n"
       "                           there are at most 256 of them)\n"
       "      --no-tracker         do not read the engine's file tracker; find files by probing the\n"
@@ -256,6 +258,7 @@ namespace cub_volmap
       {"warn-idle", required_argument, nullptr, OPT_WARN_IDLE},
       {"temp-path", required_argument, nullptr, OPT_TEMP_PATH},
       {"no-tracker", no_argument, nullptr, OPT_NO_TRACKER},
+      {"io-limit", required_argument, nullptr, OPT_IO_LIMIT},
       {"version", no_argument, nullptr, OPT_VERSION},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0}
@@ -363,6 +366,14 @@ namespace cub_volmap
 	    break;
 	  case OPT_NO_TRACKER:
 	    out.noTracker = true;
+	    break;
+	  case OPT_IO_LIMIT:
+	    if (!parseStrictInt (optarg, v) || v < 0 || v > 10000)
+	      {
+		std::fprintf (stderr, "volmap: --io-limit: '%s' is out of range (0..10000)\n", optarg);
+		return ParseStatus::Error;
+	      }
+	    out.ioLimitMbS = static_cast<int> (v);
 	    break;
 	  case OPT_VERSION:
 	    return ParseStatus::Version;

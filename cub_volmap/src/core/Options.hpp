@@ -56,6 +56,7 @@ namespace cub_volmap
     int rows = 20;
     int tickSec = 2;
     int warnIdlePct = 0;   // 0 = disabled
+    int ioLimitMbS = kDefaultIoLimitMbS; // 0 = unlimited
 
     bool wide = false;
     bool plain = false;

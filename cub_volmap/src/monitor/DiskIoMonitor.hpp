@@ -50,6 +50,7 @@ namespace cub_volmap
     private:
       void clearDiskMetrics () noexcept;
       void clearServerMetrics () noexcept;
+      void updateBusyFlag () noexcept;
       void sampleServerIo (pid_t serverPid);
       static bool readDiskstatsRow (int majorN, int minorN, std::string &nameOut, unsigned long long &rdSect,
 				    unsigned long long &wrSect, unsigned long long &ioTicks,
@@ -78,6 +79,7 @@ namespace cub_volmap
       unsigned long long srvRd_ = 0;
       unsigned long long srvWr_ = 0;
       double srvMbS_ = 0.0;
+      bool srvBusy_ = false;
   };
 } // namespace cub_volmap
 

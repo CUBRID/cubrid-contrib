@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/IoThrottle.hpp"
 #include "monitor/DiskIoMonitor.hpp"
 #include "storage/FileDiscovery.hpp"
 #include "storage/VolumeRepository.hpp"
@@ -49,7 +50,8 @@ namespace cub_volmap
   {
     public:
       WorkerPool (VolumeRepository &vols, FileDiscovery &discovery, const DiskIoMonitor &io,
-		  std::atomic<bool> &holdFlag, std::atomic<unsigned> &refreshGen);
+		  std::atomic<bool> &holdFlag, std::atomic<unsigned> &refreshGen,
+		  int ioLimitMbS = kDefaultIoLimitMbS);
       ~WorkerPool ();
 
       WorkerPool (const WorkerPool &) = delete;
@@ -183,6 +185,8 @@ namespace cub_volmap
       std::vector<char> bBuf_;
 
       std::atomic<bool> listFrozen_{false};
+      int ioLimitMbS_ = kDefaultIoLimitMbS;
+      IoThrottle scanThrottle_;
   };
 } // namespace cub_volmap
 

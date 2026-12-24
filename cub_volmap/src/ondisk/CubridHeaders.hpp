@@ -59,6 +59,8 @@ namespace cub_volmap
   constexpr int kAutoSweepMax = 256;
   constexpr int kTdeSampleSectors = 64;
   constexpr int kIoBusyPct = 80;
+  constexpr int kDefaultIoLimitMbS = 0;
+  constexpr double kServerIoBusyMbS = 10.0;
   constexpr int kJsonSchemaVersion = 1;
   static_assert (PAGE_VACUUM_DATA == 13, "PAGE_VACUUM_DATA enum value changed");
   static_assert (PAGE_OOS == 14, "PAGE_OOS enum value changed");

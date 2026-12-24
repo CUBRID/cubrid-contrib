@@ -73,7 +73,15 @@ namespace cub_volmap
 	      {
 		if (slots_[i]->rawFd () >= 0)
 		  {
-		    pinnedCount_++;
+		    if (slots_[i]->isTempPurpose ())
+		      {
+			close (slots_[i]->rawFd ());
+			slots_[i]->setRawFd (-1);
+		      }
+		    else
+		      {
+			pinnedCount_++;
+		      }
 		  }
 		slots_[i] = nullptr;
 	      }
@@ -95,6 +103,11 @@ namespace cub_volmap
   {
     if (pinned_)
       {
+	/* Never pin temporary volumes so deleted/recreated spill files release disk space immediately. */
+	if (vol.isTempPurpose ())
+	  {
+	    return -1;
+	  }
 	int fd = vol.rawFd ();
 	if (fd >= 0)
 	  {

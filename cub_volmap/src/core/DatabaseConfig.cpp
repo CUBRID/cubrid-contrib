@@ -801,4 +801,73 @@ namespace cub_volmap
 
     return readActiveLogHeaderFromPath (lgatPath);
   }
+
+  bool DatabaseConfig::readActiveLogLsa (const std::string &lgatPath, ActiveLogLsaSnapshot &out)
+  {
+    out = ActiveLogLsaSnapshot{};
+    if (lgatPath.empty ())
+      {
+	return false;
+      }
+    const int fd = open (lgatPath.c_str (), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+      {
+	return false;
+      }
+    unsigned char buf[512];
+    const ssize_t got = pread (fd, buf, sizeof (buf), 0);
+    close (fd);
+    if (got <= 0)
+      {
+	return false;
+      }
+    const size_t n = static_cast<size_t> (got);
+    static constexpr char kLogActiveMagic[] = "CUBRID/LogActive";
+    static constexpr size_t kLogActiveMagicLen = sizeof (kLogActiveMagic) - 1;
+    size_t scanStart = n;
+    for (size_t off = 0; off + kLogActiveMagicLen <= n; off++)
+      {
+	if (std::memcmp (buf + off, kLogActiveMagic, kLogActiveMagicLen) == 0)
+	  {
+	    scanStart = off + 25;
+	    break;
+	  }
+      }
+    if (scanStart >= n)
+      {
+	return false;
+      }
+    for (size_t i = scanStart; i + 80 <= n; i++)
+      {
+	if (!std::isdigit (buf[i]) || (i > scanStart && (std::isdigit (buf[i - 1]) || buf[i - 1] == '.')))
+	  {
+	    continue;
+	  }
+	size_t j = i;
+	while (j < n && (std::isdigit (buf[j]) || buf[j] == '.'))
+	  {
+	    j++;
+	  }
+	if (j - i >= 3 && j - i < 15 && j < n && buf[j] == '\0'
+	    && isValidCubridRelease (reinterpret_cast<const char *> (buf + i), j - i))
+	  {
+	    INT16 iop = 0, logp = 0;
+	    std::memcpy (&iop, buf + i + 20, sizeof (iop));
+	    std::memcpy (&logp, buf + i + 22, sizeof (logp));
+	    if ((iop == 4096 || iop == 8192 || iop == 16384)
+		&& (logp == 4096 || logp == 8192 || logp == 16384)
+		&& buf[i + 24] <= 1)
+	      {
+		/* Verified identical across CUBRID 10.1-11.5 relative to db_release:
+		 * +32 mvcc_next_id, +64 append_lsa, +72 chkpt_lsa. */
+		std::memcpy (&out.mvccNextId, buf + i + 32, sizeof (out.mvccNextId));
+		std::memcpy (&out.appendLsa, buf + i + 64, sizeof (out.appendLsa));
+		std::memcpy (&out.chkptLsa, buf + i + 72, sizeof (out.chkptLsa));
+		out.valid = true;
+		return true;
+	      }
+	  }
+      }
+    return false;
+  }
 } // namespace cub_volmap

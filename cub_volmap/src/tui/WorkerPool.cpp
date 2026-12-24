@@ -16,6 +16,7 @@
 
 #include "tui/WorkerPool.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <fcntl.h>
@@ -24,8 +25,9 @@
 namespace cub_volmap
 {
   WorkerPool::WorkerPool (VolumeRepository &vols, FileDiscovery &discovery, const DiskIoMonitor &io,
-			  std::atomic<bool> &holdFlag, std::atomic<unsigned> &refreshGen)
-    : vols_ (vols), discovery_ (discovery), io_ (io), hold_ (holdFlag), refreshGen_ (refreshGen)
+			  std::atomic<bool> &holdFlag, std::atomic<unsigned> &refreshGen, int ioLimitMbS)
+    : vols_ (vols), discovery_ (discovery), io_ (io), hold_ (holdFlag), refreshGen_ (refreshGen),
+      ioLimitMbS_ (ioLimitMbS > 0 ? ioLimitMbS : 0), scanThrottle_ (ioLimitMbS > 0 ? ioLimitMbS : 0)
   {
   }
 
@@ -411,7 +413,10 @@ namespace cub_volmap
     clock_gettime (CLOCK_MONOTONIC, &now);
     const bool idle = (now.tv_sec - lastKeySec_.load (std::memory_order_relaxed)) > 2;
     const bool busy = io_.isBusy ();
-    const bool done = discovery_.stepProgressive (busy ? 512 : 8192, idle && !busy, true, busy);
+    const int effRate = (ioLimitMbS_ > 0) ? (busy ? std::max (5, ioLimitMbS_ / 4) : ioLimitMbS_) : 0;
+    scanThrottle_.setRateMbS (effRate);
+    const bool done = discovery_.stepProgressive (busy ? 128 : 1024, idle && !busy, true, busy,
+						  (effRate > 0) ? &scanThrottle_ : nullptr);
     throttleOut = (busy && !done);
 
     clock_gettime (CLOCK_MONOTONIC, &now);

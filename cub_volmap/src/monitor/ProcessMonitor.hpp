@@ -17,9 +17,12 @@
 #ifndef CUB_VOLMAP_MONITOR_PROCESS_MONITOR_HPP_
 #define CUB_VOLMAP_MONITOR_PROCESS_MONITOR_HPP_
 
+#include <cstdint>
 #include <ctime>
 #include <string>
 #include <sys/types.h>
+#include <unordered_map>
+#include <vector>
 
 namespace cub_volmap
 {
@@ -38,7 +41,8 @@ namespace cub_volmap
   };
 
   /* Reads /proc/<pid>/cmdline, /proc/<pid>/stat, /proc/net/unix, and active log fcntl F_GETLK
-   * without ever contacting cub_server. */
+   * without ever contacting cub_server. Caches per-(pid, starttime) cmdline classifications to avoid
+   * repeatedly touching target mm->mmap_lock across ticks. */
   class ProcessMonitor
   {
     public:
@@ -53,11 +57,41 @@ namespace cub_volmap
       bool holdReason (std::string &reasonOut) const;
 
     private:
+      struct CachedProcEntry
+      {
+	long long starttime = -1;
+	bool isServerForDb = false;
+	int utilIdx = -1;
+	uint64_t seenGen = 0;
+      };
+
+      struct CandKey
+      {
+	pid_t pid = 0;
+	long long starttime = -1;
+
+	bool operator== (const CandKey &o) const noexcept { return pid == o.pid && starttime == o.starttime; }
+      };
+
       static int readCmdline (pid_t pid, char *buf, size_t bufsz, char **argv, int maxargv, bool &deniedOut);
+      static bool readProcStarttime (pid_t pid, long long &startOut, bool &deniedOut);
       static long readProcessElapsed (pid_t pid);
       static int isServerRegistered (pid_t pid);
 
       ProcessSnapshot snap_;
+      std::string cachedDbName_;
+      uint64_t scanGen_ = 0;
+      std::unordered_map<pid_t, CachedProcEntry> procCache_;
+
+      pid_t lastRegPid_ = 0;
+      long long lastRegStarttime_ = -1;
+      int lastRegResult_ = 0;
+      unsigned regAge_ = 0;
+
+      dev_t lastFdLgDev_ = 0;
+      ino_t lastFdLgIno_ = 0;
+      std::vector<CandKey> lastFdCands_;
+      pid_t lastFdMatchedPid_ = 0;
   };
 } // namespace cub_volmap
 

@@ -30,12 +30,10 @@ namespace cub_volmap
     out.p0 = p0;
     long pEnd = p0 + perPages;
 
-    if (residencyOn && !vol.residency ().resPrefix.empty () && p0 < totalPages)
+    if (residencyOn && vol.residency ().available () && p0 < totalPages)
       {
 	const long pe = (pEnd > totalPages) ? totalPages : pEnd;
-	const auto &rpfx = vol.residency ().resPrefix;
-	const long rp = static_cast<long> (rpfx[static_cast<size_t> (pe)])
-			- static_cast<long> (rpfx[static_cast<size_t> (p0)]);
+	const long rp = static_cast<long> (vol.residency ().rangeRes (static_cast<size_t> (p0), static_cast<size_t> (pe)));
 	const int sub = vol.ioPageSize () / 4096;
 	const double rr = (pe > p0) ? (static_cast<double> (rp) / (static_cast<double> (pe - p0) * sub)) : 0.0;
 	out.resBg = static_cast<signed char> ((rr >= 0.8) ? 1 : (rr >= 0.3) ? 0 : -1);

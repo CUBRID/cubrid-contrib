@@ -112,6 +112,57 @@ namespace cub_volmap
     return argc;
   }
 
+  bool ProcessMonitor::readProcStarttime (pid_t pid, long long &startOut, bool &deniedOut)
+  {
+    startOut = -1;
+    char path[64], line[1024];
+    std::snprintf (path, sizeof (path), "/proc/%ld/stat", static_cast<long> (pid));
+    const int fd = open (path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+      {
+	if (errno == EACCES || errno == EPERM)
+	  {
+	    deniedOut = true;
+	  }
+	return false;
+      }
+    const ssize_t n = read (fd, line, sizeof (line) - 1);
+    const int readErr = errno;
+    close (fd);
+    if (n <= 0)
+      {
+	if (n < 0 && (readErr == EACCES || readErr == EPERM))
+	  {
+	    deniedOut = true;
+	  }
+	return false;
+      }
+    line[n] = '\0';
+    const char *p = std::strrchr (line, ')');
+    if (p == nullptr)
+      {
+	return false;
+      }
+    p++;
+    for (int field = 3; *p != '\0'; field++)
+      {
+	while (*p == ' ')
+	  {
+	    p++;
+	  }
+	if (field == 22)
+	  {
+	    startOut = std::atoll (p);
+	    return startOut >= 0;
+	  }
+	while (*p != '\0' && *p != ' ')
+	  {
+	    p++;
+	  }
+      }
+    return false;
+  }
+
   long ProcessMonitor::readProcessElapsed (pid_t pid)
   {
     double uptime = -1.0;
@@ -456,9 +507,23 @@ namespace cub_volmap
 	return;
       }
 
+    if (cachedDbName_ != dbName)
+      {
+	cachedDbName_ = dbName;
+	procCache_.clear ();
+	lastRegPid_ = 0;
+	lastRegStarttime_ = -1;
+	lastRegResult_ = 0;
+	regAge_ = 0;
+	lastFdLgDev_ = 0;
+	lastFdLgIno_ = 0;
+	lastFdCands_.clear ();
+	lastFdMatchedPid_ = 0;
+      }
+    scanGen_++;
     np.scanned = true;
     bool sawProcDenied = false;
-    std::vector<pid_t> serverCands;
+    std::vector<CandKey> serverCands;
     struct dirent *de = nullptr;
     while ((de = readdir (d)) != nullptr)
       {
@@ -467,68 +532,103 @@ namespace cub_volmap
 	    continue;
 	  }
 	const pid_t pid = static_cast<pid_t> (std::atol (de->d_name));
+	long long stTime = -1;
+	const bool haveSt = readProcStarttime (pid, stTime, sawProcDenied);
+	if (haveSt)
+	  {
+	    auto it = procCache_.find (pid);
+	    if (it != procCache_.end () && it->second.starttime == stTime)
+	      {
+		it->second.seenGen = scanGen_;
+		if (it->second.isServerForDb)
+		  {
+		    serverCands.push_back (CandKey{pid, stTime});
+		  }
+		else if (it->second.utilIdx >= 0)
+		  {
+		    const long el = readProcessElapsed (pid);
+		    if (np.util.empty () || el > np.utilElapsed)
+		      {
+			np.util = kUtilNames[it->second.utilIdx];
+			np.utilPid = pid;
+			np.utilElapsed = el;
+		      }
+		  }
+		continue;
+	      }
+	  }
+
 	char buf[4096];
 	char *argv[64];
 	const int argc = readCmdline (pid, buf, sizeof (buf), argv, 64, sawProcDenied);
-	if (argc < 2)
+	CachedProcEntry ent;
+	ent.starttime = stTime;
+	ent.seenGen = scanGen_;
+	if (argc >= 2)
 	  {
-	    continue;
-	  }
-	const char *a0 = FormatUtil::basenameOf (argv[0]);
-	if (std::strcmp (a0, "cub_server") == 0)
-	  {
-	    if (dbName == argv[1])
+	    const char *a0 = FormatUtil::basenameOf (argv[0]);
+	    if (std::strcmp (a0, "cub_server") == 0)
 	      {
-		serverCands.push_back (pid);
-	      }
-	    continue;
-	  }
-	if (std::strcmp (a0, "cub_admin") != 0 && std::strcmp (a0, "cubrid") != 0)
-	  {
-	    continue;
-	  }
-	int ui = 0;
-	for (; kUtilNames[ui] != nullptr; ui++)
-	  {
-	    if (std::strcmp (argv[1], kUtilNames[ui]) == 0)
-	      {
-		break;
-	      }
-	  }
-	if (kUtilNames[ui] == nullptr)
-	  {
-	    continue;
-	  }
-	bool endOfOpts = false;
-	for (int k = 2; k < argc; k++)
-	  {
-	    if (!endOfOpts && std::strcmp (argv[k], "--") == 0)
-	      {
-		endOfOpts = true;
-		continue;
-	      }
-	    if (!endOfOpts && isValueOption (kUtilNames[ui], argv[k]))
-	      {
-		k++;
-		continue;
-	      }
-	    if ((endOfOpts || argv[k][0] != '-')
-		&& (dbName == argv[k]
-		    || (std::strncmp (argv[k], dbName.c_str (), dbName.size ()) == 0
-			&& argv[k][dbName.size ()] == '@')))
-	      {
-		const long el = readProcessElapsed (pid);
-		if (np.util.empty () || el > np.utilElapsed)
+		if (dbName == argv[1])
 		  {
-		    np.util = kUtilNames[ui];
-		    np.utilPid = pid;
-		    np.utilElapsed = el;
+		    ent.isServerForDb = true;
+		    serverCands.push_back (CandKey{pid, stTime});
 		  }
-		break;
 	      }
+	    else if (std::strcmp (a0, "cub_admin") == 0 || std::strcmp (a0, "cubrid") == 0)
+	      {
+		int ui = 0;
+		for (; kUtilNames[ui] != nullptr; ui++)
+		  {
+		    if (std::strcmp (argv[1], kUtilNames[ui]) == 0)
+		      {
+			break;
+		      }
+		  }
+		if (kUtilNames[ui] != nullptr)
+		  {
+		    bool endOfOpts = false;
+		    for (int k = 2; k < argc; k++)
+		      {
+			if (!endOfOpts && std::strcmp (argv[k], "--") == 0)
+			  {
+			    endOfOpts = true;
+			    continue;
+			  }
+			if (!endOfOpts && isValueOption (kUtilNames[ui], argv[k]))
+			  {
+			    k++;
+			    continue;
+			  }
+			if ((endOfOpts || argv[k][0] != '-')
+			    && (dbName == argv[k]
+				|| (std::strncmp (argv[k], dbName.c_str (), dbName.size ()) == 0
+				    && argv[k][dbName.size ()] == '@')))
+			  {
+			    ent.utilIdx = ui;
+			    const long el = readProcessElapsed (pid);
+			    if (np.util.empty () || el > np.utilElapsed)
+			      {
+				np.util = kUtilNames[ui];
+				np.utilPid = pid;
+				np.utilElapsed = el;
+			      }
+			    break;
+			  }
+		      }
+		  }
+	      }
+	  }
+	if (haveSt && (argc >= 2 || ent.starttime >= 0))
+	  {
+	    procCache_[pid] = ent;
 	  }
       }
     closedir (d);
+    for (auto it = procCache_.begin (); it != procCache_.end ();)
+      {
+	it = (it->second.seenGen == scanGen_) ? std::next (it) : procCache_.erase (it);
+      }
 
     /* Always inspect the active log F_GETLK holder first so multiple cub_server
      * instances sharing the same DB name are attributed accurately (and offline
@@ -556,41 +656,69 @@ namespace cub_volmap
 	  }
       }
 
+    long long serverStarttime = -1;
+    auto pickStart = [&] (pid_t pid) -> long long {
+      for (const auto &c : serverCands)
+	{
+	  if (c.pid == pid)
+	    {
+	      return c.starttime;
+	    }
+	}
+      return -1;
+    };
     if (np.logLockPid > 0)
       {
-	for (pid_t cand : serverCands)
+	for (const auto &cand : serverCands)
 	  {
-	    if (cand == np.logLockPid)
+	    if (cand.pid == np.logLockPid)
 	      {
-		np.serverPid = cand;
+		np.serverPid = cand.pid;
+		serverStarttime = cand.starttime;
 		break;
 	      }
 	  }
       }
     else if (np.logLockPid == 0 && haveLgStat && !serverCands.empty ())
       {
-	bool sawFdDenied = false;
-	for (pid_t cand : serverCands)
+	const bool sameFdKey = (lgSt.st_dev == lastFdLgDev_ && lgSt.st_ino == lastFdLgIno_
+				&& serverCands == lastFdCands_);
+	if (sameFdKey && lastFdMatchedPid_ > 0)
 	  {
-	    const FdMatchResult mr = processHoldsInode (cand, lgSt.st_dev, lgSt.st_ino);
-	    if (mr == FdMatchResult::Matched)
-	      {
-		np.serverPid = cand;
-		break;
-	      }
-	    if (mr == FdMatchResult::Denied)
-	      {
-		sawFdDenied = true;
-	      }
+	    np.serverPid = lastFdMatchedPid_;
+	    serverStarttime = pickStart (np.serverPid);
 	  }
-	if (np.serverPid == 0 && sawFdDenied)
+	else
 	  {
-	    np.procRestricted = true;
+	    bool sawFdDenied = false;
+	    for (const auto &cand : serverCands)
+	      {
+		const FdMatchResult mr = processHoldsInode (cand.pid, lgSt.st_dev, lgSt.st_ino);
+		if (mr == FdMatchResult::Matched)
+		  {
+		    np.serverPid = cand.pid;
+		    serverStarttime = cand.starttime;
+		    break;
+		  }
+		if (mr == FdMatchResult::Denied)
+		  {
+		    sawFdDenied = true;
+		  }
+	      }
+	    if (np.serverPid == 0 && sawFdDenied)
+	      {
+		np.procRestricted = true;
+	      }
+	    lastFdLgDev_ = lgSt.st_dev;
+	    lastFdLgIno_ = lgSt.st_ino;
+	    lastFdCands_ = serverCands;
+	    lastFdMatchedPid_ = sawFdDenied ? 0 : np.serverPid;
 	  }
       }
     else if (np.logLockPid < 0 && !serverCands.empty ())
       {
-	np.serverPid = serverCands[0];
+	np.serverPid = serverCands[0].pid;
+	serverStarttime = serverCands[0].starttime;
       }
 
     if (np.serverPid == 0 && geteuid () != 0 && (sawProcDenied || isProcHidePidRestricted ()))
@@ -604,12 +732,36 @@ namespace cub_volmap
 	int maj = 0, min = 0;
 	if (std::sscanf (dbRelease.c_str (), "%d.%d", &maj, &min) == 2 && (maj > 11 || (maj == 11 && min >= 1)))
 	  {
-	    np.serverRegistered = isServerRegistered (np.serverPid);
+	    /* Reuse /proc/net/unix result for 10 ticks when the same server PID is confirmed registered;
+	     * always re-check every tick when unverified/not_registered so recovery completion is noticed quickly. */
+	    if (np.serverPid == lastRegPid_ && serverStarttime >= 0 && serverStarttime == lastRegStarttime_
+		&& lastRegResult_ == 1 && regAge_ < 9)
+	      {
+		regAge_++;
+		np.serverRegistered = 1;
+	      }
+	    else
+	      {
+		np.serverRegistered = isServerRegistered (np.serverPid);
+		lastRegPid_ = np.serverPid;
+		lastRegStarttime_ = serverStarttime;
+		lastRegResult_ = np.serverRegistered;
+		regAge_ = 0;
+	      }
 	  }
 	else
 	  {
 	    np.serverRegistered = -1;
+	    lastRegPid_ = 0;
+	    lastRegResult_ = 0;
+	    regAge_ = 0;
 	  }
+      }
+    else
+      {
+	lastRegPid_ = 0;
+	lastRegResult_ = 0;
+	regAge_ = 0;
       }
     snap_ = std::move (np);
   }

@@ -102,7 +102,7 @@ namespace cub_volmap
       {
 	const int sub = vol.ioPageSize () / 4096;
 	const double rr
-	    = (sub > 0) ? (static_cast<double> (vol.residency ().respg[static_cast<size_t> (pg)]) / sub) : 0.0;
+	    = (sub > 0) ? (static_cast<double> (vol.residency ().pageRes (static_cast<size_t> (pg))) / sub) : 0.0;
 	rbg_[ci] = static_cast<char> ((rr >= 0.8) ? 2 : (rr >= 0.3) ? 1 : 0);
       }
 
@@ -326,7 +326,7 @@ namespace cub_volmap
       {
 	const int sub = vol.ioPageSize () / 4096;
 	const double rr
-	    = (sub > 0) ? (static_cast<double> (vol.residency ().respg[static_cast<size_t> (pg)]) / sub) : 0.0;
+	    = (sub > 0) ? (static_cast<double> (vol.residency ().pageRes (static_cast<size_t> (pg))) / sub) : 0.0;
 	const char shade = static_cast<char> ((rr >= 0.8) ? 2 : (rr >= 0.3) ? 1 : 0);
 	const int ncellReal = (vol.userSize () + kPageCellBytes - 1) / kPageCellBytes;
 	int lim = std::min ({ row0 * w_ + ncellReal, (row0 + grows) * w_, w_ * rows_ });

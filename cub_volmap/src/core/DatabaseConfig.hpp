@@ -17,6 +17,7 @@
 #ifndef CUB_VOLMAP_CORE_DATABASE_CONFIG_HPP_
 #define CUB_VOLMAP_CORE_DATABASE_CONFIG_HPP_
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,19 @@ namespace cub_volmap
   {
     int volid = 0;
     std::string path;
+  };
+
+  struct ActiveLogLsaSnapshot
+  {
+    bool valid = false;
+    uint64_t appendLsa = 0;
+    uint64_t chkptLsa = 0;
+    uint64_t mvccNextId = 0;
+
+    bool operator== (const ActiveLogLsaSnapshot &o) const noexcept
+    {
+      return valid && o.valid && appendLsa == o.appendLsa && chkptLsa == o.chkptLsa && mvccNextId == o.mvccNextId;
+    }
   };
 
   struct LogHeaderInfo
@@ -65,6 +79,7 @@ namespace cub_volmap
       static bool readHaCopyLogBase (const std::string &dbName, std::string &pathOut);
       static LogHeaderInfo readActiveLogHeaderFromPath (const std::string &lgatPath);
       static LogHeaderInfo readActiveLogHeader (const std::string &vinfPath);
+      static bool readActiveLogLsa (const std::string &lgatPath, ActiveLogLsaSnapshot &out);
   };
 } // namespace cub_volmap
 

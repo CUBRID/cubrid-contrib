@@ -15,13 +15,16 @@
  */
 
 #include "storage/DeepScanner.hpp"
+#include "core/IoThrottle.hpp"
 #include "monitor/DiskIoMonitor.hpp"
 #include "ondisk/CubridHeaders.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <new>
 #include <sys/mman.h>
@@ -97,9 +100,10 @@ namespace cub_volmap
     return raOsPages;
   }
 
-  void DeepScanner::returnColdCache (Volume &vol, const unsigned char *prevec, size_t o0, size_t o1, bool count)
+  void DeepScanner::returnColdCache (int vfd, Volume &vol, const unsigned char *vec, size_t vecBaseOsPg, size_t o0,
+				     size_t o1, bool count)
   {
-    if (prevec == nullptr)
+    if (vec == nullptr || o1 <= o0 || vfd < 0)
       {
 	return;
       }
@@ -107,14 +111,14 @@ namespace cub_volmap
     size_t r0 = static_cast<size_t> (-1);
     for (size_t o = o0; o <= o1; o++)
       {
-	const bool cold = (o < o1) && ((prevec[o] & 1) == 0);
+	const bool cold = (o < o1) && ((vec[o - vecBaseOsPg] & 1) == 0);
 	if (cold && r0 == static_cast<size_t> (-1))
 	  {
 	    r0 = o;
 	  }
 	else if (!cold && r0 != static_cast<size_t> (-1))
 	  {
-	    (void) posix_fadvise (vol.fd (), static_cast<off_t> (r0 * osPg),
+	    (void) posix_fadvise (vfd, static_cast<off_t> (r0 * osPg),
 				  static_cast<off_t> ((o - r0) * osPg), POSIX_FADV_DONTNEED);
 	    if (count)
 	      {
@@ -122,18 +126,27 @@ namespace cub_volmap
 	      }
 	    r0 = static_cast<size_t> (-1);
 	  }
-	if (count && o < o1 && ((prevec[o] & 1) != 0))
+	if (count && o < o1 && ((vec[o - vecBaseOsPg] & 1) != 0))
 	  {
 	    vol.deep ().cacheKept += static_cast<int64_t> (osPg);
 	  }
       }
   }
 
-  void DeepScanner::scan (VolumeRepository &vols, const VolIdFilter &filter)
+  bool DeepScanner::scan (VolumeRepository &vols, const VolIdFilter &filter, int ioLimitMbS, DiskIoMonitor *io,
+			  pid_t serverPid, const std::atomic<bool> *stopFlag)
   {
+    static constexpr size_t kDeepMapChunkBytes = 256ULL * 1024ULL * 1024ULL;
     const int prv = userAreaOffset ();
     const size_t osPg = osPageSize ();
-    for (int vi = 0; vi < vols.count (); vi++)
+    const int baseRate = (ioLimitMbS > 0) ? ioLimitMbS : 0;
+    const int busyRate = (baseRate > 0) ? std::max (5, baseRate / 4) : 0;
+    IoThrottle throttle (baseRate);
+    struct timespec lastSample{};
+    clock_gettime (CLOCK_MONOTONIC, &lastSample);
+    bool stopped = false;
+
+    for (int vi = 0; vi < vols.count () && !stopped; vi++)
       {
 	Volume &vol = vols.at (vi);
 	if (!filter.isSelected (vol.volId ()))
@@ -143,64 +156,161 @@ namespace cub_volmap
 	const size_t sectBytes = static_cast<size_t> (kSectNPages) * static_cast<size_t> (vol.ioPageSize ());
 	const size_t osPerSect = (sectBytes + osPg - 1) / osPg;
 	const size_t maplen = static_cast<size_t> (vol.nSectTotal ()) * sectBytes;
-	const size_t preOsPages = (maplen + osPg - 1) / osPg;
+	const size_t totalOsPages = (maplen + osPg - 1) / osPg;
 	const size_t raOsPages = readAheadOsPages (vol.path ().c_str ());
 
-	std::vector<unsigned char> prevec;
-	int snapErr = 0;
-	if (maplen > 0)
+	if (maplen == 0)
 	  {
-	    const int mapFd = vol.fd ();
-	    if (mapFd < 0)
-	      {
-		snapErr = errno ? errno : EIO;
-	      }
-	    else
-	      {
-		MmapGuard mg{mmap (nullptr, maplen, PROT_READ, MAP_SHARED, mapFd, 0), maplen};
-		if (mg.ptr == MAP_FAILED)
-		  {
-		    snapErr = errno ? errno : EIO;
-		  }
-		else
-		  {
-		    try
-		      {
-			prevec.resize (preOsPages);
-		      }
-		    catch (const std::bad_alloc &)
-		      {
-			snapErr = ENOMEM;
-			prevec.clear ();
-		      }
-		    if (snapErr == 0 && mincore (mg.ptr, maplen, prevec.data ()) != 0)
-		      {
-			snapErr = errno ? errno : EIO;
-			prevec.clear ();
-		      }
-		  }
-	      }
+	    continue;
 	  }
-	const unsigned char *prePtr = prevec.empty () ? nullptr : prevec.data ();
-	if (maplen > 0 && prePtr == nullptr)
+	int localFd = -1;
+	const int cachedFd = vol.isTempPurpose () ? -1 : vol.fd ();
+	int mapFd = cachedFd;
+	if (mapFd < 0)
 	  {
+	    localFd = open (vol.path ().c_str (), O_RDONLY | O_CLOEXEC);
+	    mapFd = localFd;
+	  }
+	struct LocalFdGuard
+	{
+	  int fd = -1;
+	  ~LocalFdGuard () { if (fd >= 0) close (fd); }
+	} localFdGuard{localFd};
+	if (mapFd < 0)
+	  {
+	    const int snapErr = errno ? errno : EIO;
 	    std::fprintf (stderr,
 			  "volmap: --deep: %s: cannot snapshot OS page cache (%s) - skipping volume to avoid polluting"
 			  " page cache\n",
-			  vol.path ().c_str (), std::strerror (snapErr ? snapErr : EIO));
+			  vol.path ().c_str (), std::strerror (snapErr));
 	    continue;
 	  }
 
+	/* Keep mmap bounded to 256MB windows and re-sample mincore immediately before each sector
+	 * read so pages warmed by the server during a long scan are never evicted via DONTNEED. */
+	MmapGuard mg;
+	size_t winStartByte = 0;
+	size_t winLenByte = 0;
+	std::vector<unsigned char> sectVec;
 	std::vector<char> sectbuf (sectBytes);
+	bool snapChecked = false;
+	bool skipVol = false;
+
+	auto ensureWindow = [&] (size_t startByte, size_t endByte, int &errOut) -> bool {
+	  errOut = 0;
+	  if (mg.ptr != MAP_FAILED && startByte >= winStartByte && endByte <= winStartByte + winLenByte)
+	    {
+	      return true;
+	    }
+	  if (mg.ptr != MAP_FAILED)
+	    {
+	      munmap (mg.ptr, mg.len);
+	      mg.ptr = MAP_FAILED;
+	      mg.len = 0;
+	    }
+	  const size_t alignedStart = (startByte / osPg) * osPg;
+	  size_t needLen = (endByte > alignedStart) ? (endByte - alignedStart) : osPg;
+	  size_t chunkLen = (kDeepMapChunkBytes > needLen) ? kDeepMapChunkBytes : needLen;
+	  if (alignedStart >= maplen)
+	    {
+	      errOut = EINVAL;
+	      return false;
+	    }
+	  if (chunkLen > maplen - alignedStart)
+	    {
+	      chunkLen = maplen - alignedStart;
+	    }
+	  void *p = mmap (nullptr, chunkLen, PROT_READ, MAP_SHARED, mapFd, static_cast<off_t> (alignedStart));
+	  if (p == MAP_FAILED)
+	    {
+	      errOut = errno ? errno : EIO;
+	      return false;
+	    }
+	  mg.ptr = p;
+	  mg.len = chunkLen;
+	  winStartByte = alignedStart;
+	  winLenByte = chunkLen;
+	  return true;
+	};
 
 	const auto &r = vol.read ();
 	auto &ds = vol.deep ();
 	for (DKNSECTS s = 0; s < vol.nSectTotal (); s++)
 	  {
+	    if (stopFlag != nullptr && stopFlag->load (std::memory_order_relaxed))
+	      {
+		stopped = true;
+		break;
+	      }
 	    if (!r.stab[static_cast<size_t> (s)])
 	      {
 		continue;
 	      }
+	    if (io != nullptr)
+	      {
+		struct timespec now{};
+		clock_gettime (CLOCK_MONOTONIC, &now);
+		const long dtMs = (now.tv_sec - lastSample.tv_sec) * 1000L
+				  + (now.tv_nsec - lastSample.tv_nsec) / 1000000L;
+		if (dtMs >= 500L)
+		  {
+		    io->sample (serverPid);
+		    lastSample = now;
+		    if (baseRate > 0)
+		      {
+			throttle.setRateMbS (io->isBusy () ? busyRate : baseRate);
+		      }
+		  }
+	      }
+	    if (baseRate > 0 && !throttle.consume (sectBytes, stopFlag))
+	      {
+		stopped = true;
+		break;
+	      }
+	    const size_t o0 = static_cast<size_t> (s) * osPerSect;
+	    const size_t o1 = std::min (o0 + osPerSect, totalOsPages);
+	    const size_t o2 = std::min (o1 + raOsPages, totalOsPages);
+	    const size_t spanOs = (o2 > o0) ? (o2 - o0) : 0;
+	    const size_t byteStart = o0 * osPg;
+	    const size_t byteEnd = std::min (o2 * osPg, maplen);
+	    int snapErr = 0;
+	    bool haveSnap = false;
+	    if (spanOs > 0 && ensureWindow (byteStart, byteEnd, snapErr))
+	      {
+		try
+		  {
+		    sectVec.resize (spanOs);
+		    void *basePtr = static_cast<char *> (mg.ptr) + (byteStart - winStartByte);
+		    const size_t mapSpan = (byteEnd > byteStart) ? (byteEnd - byteStart) : 0;
+		    if (mapSpan > 0 && mincore (basePtr, mapSpan, sectVec.data ()) == 0)
+		      {
+			haveSnap = true;
+		      }
+		    else
+		      {
+			snapErr = errno ? errno : EIO;
+		      }
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    snapErr = ENOMEM;
+		  }
+	      }
+	    if (!haveSnap)
+	      {
+		if (!snapChecked)
+		  {
+		    std::fprintf (stderr,
+				  "volmap: --deep: %s: cannot snapshot OS page cache (%s) - skipping volume to avoid"
+				  " polluting page cache\n",
+				  vol.path ().c_str (), std::strerror (snapErr ? snapErr : EIO));
+		    skipVol = true;
+		    break;
+		  }
+		continue;
+	      }
+	    snapChecked = true;
+
 	    if (vol.readRaw (sectbuf.data (), sectBytes, static_cast<off_t> (s) * static_cast<off_t> (sectBytes))
 		!= static_cast<ssize_t> (sectBytes))
 	      {
@@ -258,14 +368,14 @@ namespace cub_volmap
 		      }
 		  }
 	      }
-	    const size_t o1 = static_cast<size_t> (s + 1) * osPerSect;
-	    const size_t o2 = (o1 + raOsPages < preOsPages) ? (o1 + raOsPages) : preOsPages;
-	    returnColdCache (vol, prePtr, static_cast<size_t> (s) * osPerSect, o1, true);
+	    returnColdCache (mapFd, vol, sectVec.data (), o0, o0, o1, true);
 	    if (s + 1 >= vol.nSectTotal () || !r.stab[static_cast<size_t> (s + 1)])
 	      {
-		returnColdCache (vol, prePtr, o1, o2, false);
+		returnColdCache (mapFd, vol, sectVec.data (), o0, o1, o2, false);
 	      }
 	  }
+	(void) skipVol;
       }
+    return !stopped;
   }
 } // namespace cub_volmap

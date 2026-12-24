@@ -17,23 +17,30 @@
 #ifndef CUB_VOLMAP_STORAGE_DEEP_SCANNER_HPP_
 #define CUB_VOLMAP_STORAGE_DEEP_SCANNER_HPP_
 
+#include <atomic>
 #include <cstddef>
+#include <sys/types.h>
 
 #include "core/Options.hpp"
 #include "storage/VolumeRepository.hpp"
 
 namespace cub_volmap
 {
+  class DiskIoMonitor;
+
   /* L4 deep scan: sequential sector reads inspecting SPAGE_HEADER & slots,
    * preserving pre-warm OS page cache via mincore + coalesced FADV_DONTNEED. */
   class DeepScanner
   {
     public:
       static bool verifyMincoreTrust (VolumeRepository &vols, const VolIdFilter &filter);
-      static void scan (VolumeRepository &vols, const VolIdFilter &filter);
+      static bool scan (VolumeRepository &vols, const VolIdFilter &filter,
+			int ioLimitMbS = kDefaultIoLimitMbS, DiskIoMonitor *io = nullptr,
+			pid_t serverPid = 0, const std::atomic<bool> *stopFlag = nullptr);
 
     private:
-      static void returnColdCache (Volume &vol, const unsigned char *prevec, size_t o0, size_t o1, bool count);
+      static void returnColdCache (int fd, Volume &vol, const unsigned char *vec, size_t vecBaseOsPg, size_t o0,
+				   size_t o1, bool count);
       static size_t readAheadOsPages (const char *volPath);
   };
 } // namespace cub_volmap

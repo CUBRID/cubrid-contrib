@@ -173,7 +173,7 @@ namespace cub_volmap
     utilPct_ = 0.0;
     queue_ = 0.0;
     mbS_ = 0.0;
-    busy_.store (false, std::memory_order_relaxed);
+    updateBusyFlag ();
   }
 
   void DiskIoMonitor::clearServerMetrics () noexcept
@@ -185,6 +185,24 @@ namespace cub_volmap
     srvRd_ = 0;
     srvWr_ = 0;
     srvMbS_ = 0.0;
+    srvBusy_ = false;
+    updateBusyFlag ();
+  }
+
+  void DiskIoMonitor::updateBusyFlag () noexcept
+  {
+    /* Prefer server I/O (/proc/<pid>/io) so cub_volmap's own reads never self-trigger busy.
+     * Fall back to device util% only when a server PID is known but /proc/<pid>/io is unreadable. */
+    bool isBusyNow = false;
+    if (srvOk_ == 1)
+      {
+	isBusyNow = srvBusy_;
+      }
+    else if (srvPid_ > 0 && state_ == 1 && hasDelta_)
+      {
+	isBusyNow = (utilPct_ >= kIoBusyPct);
+      }
+    busy_.store (isBusyNow, std::memory_order_relaxed);
   }
 
   bool DiskIoMonitor::readDiskstatsRow (int majorN, int minorN, std::string &nameOut, unsigned long long &rdSect,
@@ -260,6 +278,8 @@ namespace cub_volmap
 	srvLastTime_ = {0, 0};
 	srvPid_ = serverPid;
 	srvMbS_ = 0.0;
+	srvBusy_ = false;
+	updateBusyFlag ();
       }
 
     struct timespec now;
@@ -296,11 +316,13 @@ namespace cub_volmap
 	    const unsigned long long dswr = (swr >= srvWr_) ? (swr - srvWr_) : 0ULL;
 	    srvMbS_ = (static_cast<double> (dsrd) + static_cast<double> (dswr)) / (ms / 1000.0) / 1e6;
 	    srvHasDelta_ = true;
+	    srvBusy_ = (srvMbS_ >= kServerIoBusyMbS);
 	  }
 	srvRd_ = srd;
 	srvWr_ = swr;
 	srvLastTime_ = now;
 	srvOk_ = 1;
+	updateBusyFlag ();
       }
     else
       {
@@ -308,6 +330,8 @@ namespace cub_volmap
 	srvHasDelta_ = false;
 	srvLastTime_ = {0, 0};
 	srvMbS_ = 0.0;
+	srvBusy_ = false;
+	updateBusyFlag ();
       }
   }
 
@@ -348,7 +372,7 @@ namespace cub_volmap
 		    const unsigned long long drd = (rd >= rdSect_) ? (rd - rdSect_) : 0ULL;
 		    const unsigned long long dwr = (wr >= wrSect_) ? (wr - wrSect_) : 0ULL;
 		    mbS_ = (static_cast<double> (drd) + static_cast<double> (dwr)) * 512.0 / (ms / 1000.0) / 1e6;
-		    busy_.store (utilPct_ >= kIoBusyPct, std::memory_order_relaxed);
+		    updateBusyFlag ();
 		  }
 		else
 		  {

@@ -70,7 +70,7 @@ namespace cub_volmap
     if (p.residencyOn && p.vol.residency ().available () && p.pg >= 0 && w - 6 >= 34)
       {
 	std::snprintf (t1, sizeof (t1), "page %ld (%d/64) res %d/%d", p.pg, static_cast<int> (p.pg % kSectNPages) + 1,
-		       static_cast<int> (p.vol.residency ().respg[static_cast<size_t> (p.pg)]),
+		       p.vol.residency ().pageRes (static_cast<size_t> (p.pg)),
 		       p.vol.ioPageSize () / 4096);
       }
     else if (w - 6 >= 20)

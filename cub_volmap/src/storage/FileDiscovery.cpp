@@ -24,12 +24,84 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <unistd.h>
 #include <unordered_set>
 
 namespace cub_volmap
 {
+  namespace
+  {
+    size_t osPageSz () noexcept
+    {
+      const long p = sysconf (_SC_PAGESIZE);
+      return (p > 0) ? static_cast<size_t> (p) : 4096;
+    }
+
+    struct ColdRangeSnap
+    {
+      size_t alignedOff = 0;
+      std::vector<unsigned char> vec;
+    };
+
+    bool snapshotColdPages (int fd, off_t off, size_t len, ColdRangeSnap &out)
+    {
+      out.alignedOff = 0;
+      out.vec.clear ();
+      if (fd < 0 || off < 0 || len == 0)
+	{
+	  return false;
+	}
+      const size_t osPg = osPageSz ();
+      const size_t start = static_cast<size_t> (off);
+      const size_t alignedOff = (start / osPg) * osPg;
+      const size_t alignedEnd = ((start + len + osPg - 1) / osPg) * osPg;
+      const size_t alignedLen = (alignedEnd > alignedOff) ? (alignedEnd - alignedOff) : osPg;
+      void *ptr = mmap (nullptr, alignedLen, PROT_READ, MAP_SHARED, fd, static_cast<off_t> (alignedOff));
+      if (ptr == MAP_FAILED)
+	{
+	  return false;
+	}
+      const size_t nOsPg = alignedLen / osPg;
+      out.vec.resize (nOsPg);
+      const bool ok = (mincore (ptr, alignedLen, out.vec.data ()) == 0);
+      munmap (ptr, alignedLen);
+      if (!ok)
+	{
+	  out.vec.clear ();
+	  return false;
+	}
+      out.alignedOff = alignedOff;
+      return true;
+    }
+
+    void returnColdPages (int fd, const ColdRangeSnap &snap)
+    {
+      if (fd < 0 || snap.vec.empty ())
+	{
+	  return;
+	}
+      const size_t osPg = osPageSz ();
+      const size_t n = snap.vec.size ();
+      size_t r0 = static_cast<size_t> (-1);
+      for (size_t i = 0; i <= n; i++)
+	{
+	  const bool cold = (i < n) && ((snap.vec[i] & 1) == 0);
+	  if (cold && r0 == static_cast<size_t> (-1))
+	    {
+	      r0 = i;
+	    }
+	  else if (!cold && r0 != static_cast<size_t> (-1))
+	    {
+	      (void) posix_fadvise (fd, static_cast<off_t> (snap.alignedOff + r0 * osPg),
+				    static_cast<off_t> ((i - r0) * osPg), POSIX_FADV_DONTNEED);
+	      r0 = static_cast<size_t> (-1);
+	    }
+	}
+    }
+  } // namespace
+
   FileDiscovery::FileDiscovery (VolumeRepository &vols, FileRegistry &files, bool noTracker, bool fullSweep)
     : vols_ (vols), files_ (files), noTracker_ (noTracker), fullSweep_ (fullSweep)
   {
@@ -277,10 +349,14 @@ namespace cub_volmap
     return idx;
   }
 
-  void FileDiscovery::probeSector (Volume &vol, DKNSECTS s, char *iopage, int npages)
+  void FileDiscovery::probeSector (Volume &vol, DKNSECTS s, char *iopage, int npages, IoThrottle *throttle)
   {
     for (int pg = 0; pg < npages; pg++)
       {
+	if (throttle != nullptr && !throttle->consume (static_cast<size_t> (vol.ioPageSize ()), stopFlag_))
+	  {
+	    return;
+	  }
 	FILEIO_PAGE_RESERVED prvArea;
 	const long lp = static_cast<long> (s) * kSectNPages + pg;
 	if (lp > INT32_MAX)
@@ -744,6 +820,8 @@ namespace cub_volmap
 	    Volume &vol = vols_.at (vi);
 	    const auto &w = vol.write ();
 	    std::vector<char> iopage (static_cast<size_t> (vol.ioPageSize ()));
+	    const bool canFadvise = vol.mincoreTrusted ();
+	    std::unordered_map<DKNSECTS, ColdRangeSnap> pfCold;
 	    DKNSECTS pfTo = 0;
 	    const int pfWindow = (pass == 0) ? 32 : 2;
 	    for (DKNSECTS s = 0; s < vol.nSectTotal (); s++)
@@ -752,21 +830,28 @@ namespace cub_volmap
 		  {
 		    continue;
 		  }
-		/* Rolling small lookahead window avoids flooding the kernel page cache on huge volumes. */
-		if (s >= pfTo)
+		/* Rolling small lookahead window avoids flooding the kernel page cache on huge volumes.
+		 * Only prefetch and DONTNEED when mincore is trusted, returning only previously-cold pages. */
+		if (canFadvise && s >= pfTo)
 		  {
+		    const int vfd = vol.isTempPurpose () ? vol.rawFd () : vol.fd ();
 		    int n = 0;
 		    for (DKNSECTS a = s; a < vol.nSectTotal () && n < pfWindow; a++)
 		      {
 			if (w.stab[static_cast<size_t> (a)] && w.owner[static_cast<size_t> (a)] < 0)
 			  {
 			    const long lpg = static_cast<long> (a) * kSectNPages;
-			    if (lpg <= INT32_MAX)
+			    if (lpg <= INT32_MAX && vfd >= 0)
 			      {
-				(void) posix_fadvise (vol.fd (), static_cast<off_t> (lpg) * vol.ioPageSize (),
-						      (pass == 0) ? static_cast<off_t> (sizeof (FILEIO_PAGE_RESERVED))
-								  : static_cast<off_t> (kSectNPages) * vol.ioPageSize (),
-						      POSIX_FADV_WILLNEED);
+				const off_t off = static_cast<off_t> (lpg) * vol.ioPageSize ();
+				const size_t len = (pass == 0) ? static_cast<size_t> (vol.ioPageSize ())
+							       : static_cast<size_t> (kSectNPages) * static_cast<size_t> (vol.ioPageSize ());
+				ColdRangeSnap snap;
+				if (snapshotColdPages (vfd, off, len, snap))
+				  {
+				    pfCold[a] = std::move (snap);
+				    (void) posix_fadvise (vfd, off, static_cast<off_t> (len), POSIX_FADV_WILLNEED);
+				  }
 				n++;
 			      }
 			  }
@@ -778,6 +863,24 @@ namespace cub_volmap
 		    probeSectors_.fetch_add (1, std::memory_order_relaxed);
 		  }
 		probeSector (vol, s, iopage.data (), (pass == 0) ? 1 : kSectNPages);
+		if (canFadvise)
+		  {
+		    auto it = pfCold.find (s);
+		    if (it != pfCold.end ())
+		      {
+			const int vfd = vol.isTempPurpose () ? vol.rawFd () : vol.fd ();
+			returnColdPages (vfd, it->second);
+			pfCold.erase (it);
+		      }
+		  }
+	      }
+	    if (canFadvise && !pfCold.empty ())
+	      {
+		const int vfd = vol.isTempPurpose () ? vol.rawFd () : vol.fd ();
+		for (const auto &kv : pfCold)
+		  {
+		    returnColdPages (vfd, kv.second);
+		  }
 	      }
 	    if (pass == 0)
 	      {
@@ -791,7 +894,125 @@ namespace cub_volmap
 
   bool FileDiscovery::discoverAll ()
   {
-    return discoverFromPass (0);
+    const bool ok = discoverFromPass (0);
+    if (ok)
+      {
+	captureRefreshSnap (false);
+      }
+    return ok;
+  }
+
+  std::string FileDiscovery::resolveLgatPath () const
+  {
+    if (!vols_.activeLogPath ().empty ())
+      {
+	return vols_.activeLogPath ();
+      }
+    std::string lgPath;
+    if (!vols_.vinfPath ().empty () && DatabaseConfig::findPathInVinf (vols_.vinfPath (), kActiveLogVolId, lgPath))
+      {
+	return lgPath;
+      }
+    return {};
+  }
+
+  bool FileDiscovery::captureVolSigs (std::vector<VolStatSig> &out, bool &hasTempOut) const
+  {
+    out.clear ();
+    hasTempOut = false;
+    out.reserve (static_cast<size_t> (vols_.count ()));
+    for (int vi = 0; vi < vols_.count (); vi++)
+      {
+	const Volume &vol = vols_.at (vi);
+	if (vol.isTempPurpose () || vol.stabOutOfRange ())
+	  {
+	    hasTempOut = true;
+	    return false;
+	  }
+	struct stat st{};
+	const int rfd = vol.rawFd ();
+	if ((rfd >= 0 ? fstat (rfd, &st) : stat (vol.path ().c_str (), &st)) != 0)
+	  {
+	    return false;
+	  }
+	VolStatSig sig;
+	sig.volid = vol.volId ();
+	sig.instanceId = vol.instanceId ();
+	sig.nSectTotal = vol.nSectTotal ();
+	sig.size = static_cast<int64_t> (st.st_size);
+	sig.mtimeSec = static_cast<int64_t> (st.st_mtim.tv_sec);
+	sig.mtimeNsec = static_cast<int64_t> (st.st_mtim.tv_nsec);
+	out.push_back (sig);
+      }
+    return !out.empty ();
+  }
+
+  void FileDiscovery::captureRefreshSnap (bool hadSkipped)
+  {
+    hasPrevRefreshSnap_ = false;
+    prevHadSkipped_ = hadSkipped;
+    prevVolSig_.clear ();
+    prevLogLsa_ = ActiveLogLsaSnapshot{};
+    if (hadSkipped || vols_.count () == 0)
+      {
+	return;
+      }
+    bool hasTemp = false;
+    if (!captureVolSigs (prevVolSig_, hasTemp) || hasTemp)
+      {
+	prevVolSig_.clear ();
+	return;
+      }
+    const std::string lg = resolveLgatPath ();
+    if (lg.empty () || !DatabaseConfig::readActiveLogLsa (lg, prevLogLsa_))
+      {
+	prevVolSig_.clear ();
+	prevLogLsa_ = ActiveLogLsaSnapshot{};
+	return;
+      }
+    hasPrevRefreshSnap_ = true;
+  }
+
+  bool FileDiscovery::tryGlobalRefreshShortCircuit ()
+  {
+    if (!hasPrevRefreshSnap_ || prevHadSkipped_ || vols_.count () == 0)
+      {
+	return false;
+      }
+    const std::string lg = resolveLgatPath ();
+    if (lg.empty ())
+      {
+	return false;
+      }
+    ActiveLogLsaSnapshot curLsa;
+    if (!DatabaseConfig::readActiveLogLsa (lg, curLsa) || !(curLsa == prevLogLsa_))
+      {
+	return false;
+      }
+    bool hasTemp = false;
+    std::vector<VolStatSig> curSigs;
+    if (!captureVolSigs (curSigs, hasTemp) || hasTemp || curSigs != prevVolSig_)
+      {
+	return false;
+      }
+    for (int vi = 0; vi < vols_.count (); vi++)
+      {
+	vols_.at (vi).preserveReadIntoWrite ();
+      }
+    long activeFiles = 0;
+    const int nf = files_.writeCount ();
+    for (int fi = 0; fi < nf; fi++)
+      {
+	if (!files_.writeAt (fi).isTombstone ())
+	  {
+	    activeFiles++;
+	  }
+      }
+    rfCached_ = activeFiles;
+    rfWalked_ = 0;
+    rfTrackerWalked_ = false;
+    publishIoFail (-1, 0);
+    return true;
   }
 
   void FileDiscovery::beginProgressive ()
@@ -889,6 +1110,7 @@ namespace cub_volmap
       {
 	pass1Active_ = false;
       }
+    hasPrevRefreshSnap_ = false;
     invalidateTrackerCache ();
     scanSliceGen_.fetch_add (1, std::memory_order_release);
   }
@@ -925,7 +1147,8 @@ namespace cub_volmap
     finishScan ();
   }
 
-  bool FileDiscovery::stepProgressive (long budget, bool userIdle, bool workerThreadsActive, bool ioBusy)
+  bool FileDiscovery::stepProgressive (long budget, bool userIdle, bool workerThreadsActive, bool ioBusy,
+				       IoThrottle *throttle)
   {
     if (!isScanActive () || isStopped ())
       {
@@ -976,7 +1199,10 @@ namespace cub_volmap
 		continue;
 	      }
 	    const auto &w = vol.write ();
-	    long b0 = ioBusy ? 0L : std::min (budget, 32L);
+	    const bool canFadvise = vol.mincoreTrusted ();
+	    std::unordered_map<DKNSECTS, ColdRangeSnap> pfCold;
+	    long b0 = (ioBusy || !canFadvise) ? 0L : std::min (budget, 32L);
+	    const int vfd0 = canFadvise ? (vol.isTempPurpose () ? vol.rawFd () : vol.fd ()) : -1;
 	    for (DKNSECTS ahead = pos; ahead < vol.nSectTotal () && b0 > 0;)
 	      {
 		const DKNSECTS run0 = ahead;
@@ -986,16 +1212,21 @@ namespace cub_volmap
 		    ahead++;
 		    b0--;
 		  }
-		if (ahead > run0)
+		if (ahead > run0 && vfd0 >= 0)
 		  {
 		    for (DKNSECTS pf = run0; pf < ahead; pf++)
 		      {
-			(void) posix_fadvise (vol.fd (), static_cast<off_t> (pf) * kSectNPages * vol.ioPageSize (),
-					      static_cast<off_t> (sizeof (FILEIO_PAGE_RESERVED)),
-					      POSIX_FADV_WILLNEED);
+			const off_t off = static_cast<off_t> (pf) * kSectNPages * vol.ioPageSize ();
+			const size_t len = static_cast<size_t> (vol.ioPageSize ());
+			ColdRangeSnap snap;
+			if (snapshotColdPages (vfd0, off, len, snap))
+			  {
+			    pfCold[pf] = std::move (snap);
+			    (void) posix_fadvise (vfd0, off, static_cast<off_t> (len), POSIX_FADV_WILLNEED);
+			  }
 		      }
 		  }
-		else
+		else if (ahead == run0)
 		  {
 		    ahead++;
 		  }
@@ -1005,6 +1236,10 @@ namespace cub_volmap
 	      {
 		if (isStopped ())
 		  {
+		    for (const auto &kv : pfCold)
+		      {
+			returnColdPages (vfd0, kv.second);
+		      }
 		    publishDupStats ();
 		    return false;
 		  }
@@ -1021,7 +1256,22 @@ namespace cub_volmap
 		budget--;
 		const int64_t probed = scanProbed_.fetch_add (1, std::memory_order_relaxed) + 1;
 		probeSectors_.fetch_add (1, std::memory_order_relaxed);
-		probeSector (vol, s, iopage.data (), 1);
+		ColdRangeSnap localSnap;
+		auto pfIt = pfCold.find (s);
+		const bool haveLocal = (canFadvise && pfIt == pfCold.end () && vfd0 >= 0
+					&& snapshotColdPages (vfd0,
+							      static_cast<off_t> (s) * kSectNPages * vol.ioPageSize (),
+							      static_cast<size_t> (vol.ioPageSize ()), localSnap));
+		probeSector (vol, s, iopage.data (), 1, throttle);
+		if (pfIt != pfCold.end ())
+		  {
+		    returnColdPages (vfd0, pfIt->second);
+		    pfCold.erase (pfIt);
+		  }
+		else if (haveLocal)
+		  {
+		    returnColdPages (vfd0, localSnap);
+		  }
 
 		const int64_t checkMask = (!userIdle || ioBusy) ? 0x07 : 0x3F;
 		if ((probed & checkMask) == 0)
@@ -1046,6 +1296,10 @@ namespace cub_volmap
 			  }
 		      }
 		  }
+	      }
+	    for (const auto &kv : pfCold)
+	      {
+		returnColdPages (vfd0, kv.second);
 	      }
 	  }
 
@@ -1116,13 +1370,23 @@ namespace cub_volmap
 	    continue;
 	  }
 	const auto &w = vol.write ();
+	const bool canFadvise = vol.mincoreTrusted ();
+	const int vfd1 = canFadvise ? (vol.isTempPurpose () ? vol.rawFd () : vol.fd ()) : -1;
+	std::unordered_map<DKNSECTS, ColdRangeSnap> pfCold1;
 	DKNSECTS ahead = pos;
-	for (long b1 = ioBusy ? 0L : std::min (sectBudget, 2L); ahead < vol.nSectTotal () && b1 > 0; ahead++)
+	for (long b1 = (ioBusy || !canFadvise) ? 0L : std::min (sectBudget, 2L); ahead < vol.nSectTotal () && b1 > 0;
+	     ahead++)
 	  {
-	    if (w.stab[static_cast<size_t> (ahead)] && w.owner[static_cast<size_t> (ahead)] < 0)
+	    if (w.stab[static_cast<size_t> (ahead)] && w.owner[static_cast<size_t> (ahead)] < 0 && vfd1 >= 0)
 	      {
-		(void) posix_fadvise (vol.fd (), static_cast<off_t> (ahead) * kSectNPages * vol.ioPageSize (),
-				      static_cast<off_t> (kSectNPages) * vol.ioPageSize (), POSIX_FADV_WILLNEED);
+		const off_t off = static_cast<off_t> (ahead) * kSectNPages * vol.ioPageSize ();
+		const size_t len = static_cast<size_t> (kSectNPages) * static_cast<size_t> (vol.ioPageSize ());
+		ColdRangeSnap snap;
+		if (snapshotColdPages (vfd1, off, len, snap))
+		  {
+		    pfCold1[ahead] = std::move (snap);
+		    (void) posix_fadvise (vfd1, off, static_cast<off_t> (len), POSIX_FADV_WILLNEED);
+		  }
 		b1--;
 	      }
 	  }
@@ -1131,6 +1395,10 @@ namespace cub_volmap
 	  {
 	    if (isStopped ())
 	      {
+		for (const auto &kv : pfCold1)
+		  {
+		    returnColdPages (vfd1, kv.second);
+		  }
 		publishDupStats ();
 		return false;
 	      }
@@ -1140,7 +1408,24 @@ namespace cub_volmap
 		continue;
 	      }
 	    sectBudget--;
-	    probeSector (vol, s, iopage.data (), kSectNPages);
+	    ColdRangeSnap localSnap;
+	    auto pfIt = pfCold1.find (s);
+	    const bool haveLocal = (canFadvise && pfIt == pfCold1.end () && vfd1 >= 0
+				    && snapshotColdPages (vfd1,
+							  static_cast<off_t> (s) * kSectNPages * vol.ioPageSize (),
+							  static_cast<size_t> (kSectNPages)
+							    * static_cast<size_t> (vol.ioPageSize ()),
+							  localSnap));
+	    probeSector (vol, s, iopage.data (), kSectNPages, throttle);
+	    if (pfIt != pfCold1.end ())
+	      {
+		returnColdPages (vfd1, pfIt->second);
+		pfCold1.erase (pfIt);
+	      }
+	    else if (haveLocal)
+	      {
+		returnColdPages (vfd1, localSnap);
+	      }
 
 	    clock_gettime (CLOCK_MONOTONIC, &tn);
 	    const long elapsedMs = (tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000;
@@ -1161,6 +1446,10 @@ namespace cub_volmap
 		    break;
 		  }
 	      }
+	  }
+	for (const auto &kv : pfCold1)
+	  {
+	    returnColdPages (vfd1, kv.second);
 	  }
       }
 
@@ -1196,6 +1485,10 @@ namespace cub_volmap
     if (stopFlag != nullptr)
       {
 	stopFlag_ = stopFlag;
+      }
+    if (tryGlobalRefreshShortCircuit ())
+      {
+	return true;
       }
     struct RefreshGuard
     {
@@ -1670,6 +1963,7 @@ namespace cub_volmap
       }
     publishDupStats ();
     publishIoFail (writeIoFailVol, writeIoFailErrno);
+    captureRefreshSnap (anySkipped || anyIoErr);
     return true;
   }
 } // namespace cub_volmap

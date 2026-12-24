@@ -5,9 +5,31 @@ Read-only, zero-lock visualizer and inspector for CUBRID volume files (`10.1–1
 ![batch mode](docs/cli_execution.png)
 ![interactive drill-down](docs/interactive_drilldown.png)
 
-## Install & Build
+## Install
 
-Prebuilt static binaries are distributed via **GitHub Releases** (see [Releases](#releases) below). To build from source:
+One prebuilt binary per release, from **GitHub Releases**. It is a static musl build: nothing to install, no glibc version to match, and it runs on every x86-64 Linux from **RHEL/CentOS 6 (kernel 2.6.32)** on, so the same file serves old and new hosts. Download it on any machine and copy it where it is needed.
+
+```sh
+# latest release: look up the newest cub_volmap-v* tag, then fetch the binary alone
+TAG=$(curl -fsSL https://api.github.com/repos/CUBRID/cubrid-contrib/releases | grep -o '"tag_name": *"cub_volmap-v[^"]*"' | head -1 | cut -d'"' -f4)
+curl -LO https://github.com/CUBRID/cubrid-contrib/releases/download/$TAG/cub_volmap
+chmod +x cub_volmap && ./cub_volmap --version
+
+# optional: verify the download (a .sha256 file sits next to each asset)
+curl -LO https://github.com/CUBRID/cubrid-contrib/releases/download/$TAG/cub_volmap.sha256
+sha256sum -c cub_volmap.sha256
+
+# the binary with LICENSE, NOTICE and the docs
+V=${TAG#cub_volmap-v}
+curl -LO https://github.com/CUBRID/cubrid-contrib/releases/download/$TAG/cub_volmap-$V-linux-x86_64.tar.gz
+tar xzf cub_volmap-$V-linux-x86_64.tar.gz && cub_volmap-$V/cub_volmap --version
+```
+
+For a specific version set `TAG=cub_volmap-v<X.Y>` by hand instead of the lookup. `wget` works the same way, and the files can also be taken from the [release page](https://github.com/CUBRID/cubrid-contrib/releases) in a browser. On a CentOS 6 host whose `curl` cannot reach GitHub (TLS 1.2 required), download on another machine and `scp` the single file over.
+
+## Build from source
+
+To build from source instead:
 
 ```sh
 # Default offline build (uses vendored headers in third_party/cubrid_headers/, no CUBRID checkout or network needed)
@@ -74,27 +96,24 @@ Supports `REF=<tag|sha>` and `SRC=/path/to/cubrid` (refuses `--update` if target
 
 ## Releases
 
-Each release ships one fully static Linux x86-64 binary (no glibc/libstdc++ requirement, kernel >= 3.2).
+Each release ships one Linux x86-64 binary, linked statically against musl by `tools/build_musl.sh`: no glibc or libstdc++ requirement and no kernel-version floor (no `NT_GNU_ABI_TAG`), so it runs on RHEL/CentOS 6 and everything newer. See [Install](#install) for downloading it.
 
 | Item | Convention |
 |---|---|
 | Git tag | `cub_volmap-v<X.Y[.Z]>` (e.g. `cub_volmap-v0.7`); the version string is passed to the build as `VOLMAP_VERSION` and shown by `--version` |
-| Assets | `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (binary, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt) and `.sha256` |
-| Release notes | Generated `RELEASE_NOTES-<X.Y>.md`: header provenance, supported range, checksum; the **Changes** section is written by hand before publishing |
+| Assets | `cub_volmap` (the binary alone) and `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (binary, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt), each with a `.sha256` |
+| Release notes | Generated `RELEASE_NOTES-<X.Y>.md`: install lines, header provenance, supported range, checksums; the **Changes** section is written by hand before publishing |
 
 ```sh
-# install from a release
-sha256sum -c cub_volmap-0.7-linux-x86_64.tar.gz.sha256
-tar xzf cub_volmap-0.7-linux-x86_64.tar.gz
-cub_volmap-0.7/cub_volmap --version
-
 # cut a release (maintainers)
-sh tools/release.sh 0.7            # static build + checks + dist/ tarball, .sha256, notes
+sh tools/release.sh 0.7            # musl static build + checks + dist/: binary, tarball, .sha256, notes
 git tag -a cub_volmap-v0.7 -m "cub_volmap 0.7" && git push origin cub_volmap-v0.7
 sh tools/release.sh 0.7 --publish  # or let the workflow below create the draft release
 ```
 
-`tools/ci/cub_volmap-release.yml` is a GitHub Actions workflow for the monorepo root (`.github/workflows/`): pull requests touching the tool get a build + CLI smoke check, a pushed `cub_volmap-v*` tag builds in a Rocky Linux 8 container and opens a **draft** release with the assets, and `workflow_dispatch` packages a given version without releasing.
+`tools/build_musl.sh` uses `x86_64-linux-musl-g++` from `$CXX`, `PATH` or `/opt/x86_64-linux-musl-cross`; when none is present it downloads the musl.cc cross toolchain to that directory and verifies it against the SHA-256 pinned in the script. `sh tools/release.sh 0.7 --glibc` builds with the host `g++` instead (static glibc, kernel >= 3.2; not for releases).
+
+`tools/ci/cub_volmap-release.yml` is a GitHub Actions workflow for the monorepo root (`.github/workflows/`): pull requests touching the tool get a musl build, a run of the binary inside a `centos:6` container and a CLI smoke check; a pushed `cub_volmap-v*` tag does the same and opens a **draft** release with the assets; `workflow_dispatch` packages a given version without releasing.
 
 ## Limitations
 

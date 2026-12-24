@@ -8,12 +8,15 @@
 # Triggers
 #   pull_request touching the tool  -> build + CLI checks only (artifact kept 7 days)
 #   push of tag cub_volmap-v<X.Y[.Z]> -> build, package, create a DRAFT release with
-#                                        the tarball, its .sha256 and generated notes;
-#                                        edit the Changes section and publish by hand
+#                                        the bare binary, the tarball, their .sha256
+#                                        and generated notes; edit the Changes
+#                                        section and publish by hand
 #   workflow_dispatch                -> build + package for the given version, no release
 #
-# The build runs in a Rocky Linux 8 container (glibc 2.28, GCC 8) so the fully
-# static binary runs on any x86-64 Linux with kernel >= 3.2.
+# The release binary is linked statically against musl (tools/build_musl.sh fetches
+# the pinned musl.cc cross toolchain), so one file runs on every x86-64 Linux from
+# RHEL/CentOS 6 (kernel 2.6.32) on with nothing to install. The build job proves it
+# by running the binary inside a centos:6 container.
 name: cub_volmap release
 
 on:
@@ -36,23 +39,15 @@ permissions:
 
 env:
   TOOL_DIR: cub_volmap
+  MUSL_TOOLCHAIN: /opt/x86_64-linux-musl-cross
 
 jobs:
   build:
-    name: Build static binary (Rocky Linux 8)
+    name: Build static binary (musl)
     runs-on: ubuntu-latest
-    container:
-      image: rockylinux:8
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
-      - name: Install toolchain
-        run: |
-          dnf -y install dnf-plugins-core
-          dnf config-manager --set-enabled powertools
-          dnf -y install gcc-c++ glibc-static libstdc++-static binutils file git tar gzip
-          g++ --version | head -1
-
       - uses: actions/checkout@v4
 
       - name: Determine version
@@ -73,16 +68,30 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "building cub_volmap $v"
 
-      - name: Build, check and package
+      - name: Cache musl cross toolchain
+        id: musl-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MUSL_TOOLCHAIN }}
+          key: musl-cross-${{ hashFiles(format('{0}/tools/build_musl.sh', env.TOOL_DIR)) }}
+
+      - name: Build, check and package (tools/release.sh -> tools/build_musl.sh)
         shell: bash
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sudo mkdir -p "$(dirname "$MUSL_TOOLCHAIN")" && sudo chown "$(id -u)" "$(dirname "$MUSL_TOOLCHAIN")"
           cd "$TOOL_DIR"
           sh tools/release.sh "$VERSION"
 
-      - name: Offline smoke test (CLI only)
+      - name: Run the release binary in a CentOS 6 container
+        shell: bash
+        run: |
+          cd "$TOOL_DIR"
+          docker run --rm -v "$PWD/dist:/dist:ro" centos:6 /dist/cub_volmap --version
+          docker run --rm -v "$PWD/dist:/dist:ro" centos:6 sh -c '/dist/cub_volmap --plain /no/such/volume; test $? -eq 1'
+
+      - name: Offline smoke test (host g++ build, CLI only)
         shell: bash
         run: |
           cd "$TOOL_DIR"
@@ -92,8 +101,10 @@ jobs:
         with:
           name: cub_volmap-${{ steps.ver.outputs.version }}
           path: |
+            ${{ env.TOOL_DIR }}/dist/cub_volmap
+            ${{ env.TOOL_DIR }}/dist/cub_volmap.sha256
             ${{ env.TOOL_DIR }}/dist/*.tar.gz
-            ${{ env.TOOL_DIR }}/dist/*.sha256
+            ${{ env.TOOL_DIR }}/dist/*.tar.gz.sha256
             ${{ env.TOOL_DIR }}/dist/RELEASE_NOTES-*.md
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
           if-no-files-found: error
@@ -116,11 +127,12 @@ jobs:
         run: |
           set -eu
           ls -l dist
+          ASSETS="dist/cub_volmap dist/cub_volmap.sha256 dist/*.tar.gz dist/*.tar.gz.sha256"
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release $GITHUB_REF_NAME exists - uploading assets only"
-            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$GITHUB_REF_NAME" $ASSETS --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 \
+            gh release create "$GITHUB_REF_NAME" $ASSETS \
               --draft --title "cub_volmap $VERSION" \
               --notes-file dist/RELEASE_NOTES-"$VERSION".md \
               --repo "$GITHUB_REPOSITORY"

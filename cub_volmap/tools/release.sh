@@ -16,24 +16,31 @@
 #
 # release.sh - build and package a cub_volmap release for GitHub Releases.
 #
-#   1. builds a fully static x86-64 binary with VOLMAP_VERSION=<version>,
-#   2. checks --version / --help and that the binary has no glibc requirement,
-#   3. strips it and packages dist/cub_volmap-<version>-linux-x86_64.tar.gz
-#      (+ .sha256) together with LICENSE, NOTICE, README.md and docs/usage.md,
+#   1. builds the release binary with tools/build_musl.sh: fully static against
+#      musl, no kernel floor, so the one file runs on every x86-64 Linux from
+#      RHEL/CentOS 6 on without installing anything (VOLMAP_VERSION=<version>),
+#   2. checks --version / --help, PT_INTERP absence and NT_GNU_ABI_TAG absence,
+#   3. packages dist/cub_volmap-<version>-linux-x86_64.tar.gz (+ .sha256) with
+#      LICENSE, NOTICE, README.md and docs/usage.md, and also dist/cub_volmap
+#      (+ cub_volmap.sha256): the bare binary, for a one-line download,
 #   4. writes dist/RELEASE_NOTES-<version>.md with the header provenance and
-#      checksum filled in; the "Changes" section is left for the author,
+#      checksums filled in; the "Changes" section is left for the author,
 #   5. prints the git tag / gh release commands (runs them with --publish).
 #
 # Usage:
-#   sh tools/release.sh <version> [--publish] [--allow-dynamic]
+#   sh tools/release.sh <version> [--publish] [--glibc [--allow-dynamic]]
 #     <version>        e.g. 0.7 or 0.7.1 (no leading "v"); the git tag is cub_volmap-v<version>
 #     --publish        after packaging, run `gh release create --draft` with the assets
 #                      (needs an authenticated gh; the tag must already be pushed)
-#     --allow-dynamic  accept a glibc-dynamic binary (default: fail unless fully static)
+#     --glibc          build with tools/build_standalone.sh (host g++, glibc static)
+#                      instead of musl; the binary then needs kernel >= 3.2 and is
+#                      not a release build (the check in step 2 is relaxed)
+#     --allow-dynamic  with --glibc: accept a glibc-dynamic binary
 #
-# Environment: CXX, JOBS and SRC are passed through to tools/build_standalone.sh.
-# The GitHub Actions workflow (tools/ci/cub_volmap-release.yml) runs this script
-# unchanged inside a Rocky Linux 8 container.
+# Environment: VOLMAP_VERSION is set from <version>; SRC, JOBS, MUSL_TOOLCHAIN,
+# MUSL_URL and MUSL_SHA256 pass through to tools/build_musl.sh (CXX too, for
+# --glibc). The GitHub Actions workflow (tools/ci/cub_volmap-release.yml) runs
+# this script unchanged on ubuntu-latest; build_musl.sh fetches the toolchain.
 set -eu
 SELF=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$SELF/.." && pwd)
@@ -48,11 +55,13 @@ esac
 
 VERSION=${1:-}
 PUBLISH=0
+GLIBC=0
 ALLOW_DYNAMIC=0
 shift $(( $# > 0 ? 1 : 0 ))
 for a in "$@"; do
   case "$a" in
     --publish) PUBLISH=1 ;;
+    --glibc) GLIBC=1 ;;
     --allow-dynamic) ALLOW_DYNAMIC=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "release: unknown argument: $a" >&2; exit 1 ;;
@@ -68,11 +77,16 @@ if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-
   exit 1
 fi
 
+if [ "$ALLOW_DYNAMIC" -eq 1 ] && [ "$GLIBC" -eq 0 ]; then
+  echo "release: --allow-dynamic only applies with --glibc" >&2; exit 1
+fi
+
 TAG="cub_volmap-v$VERSION"
 DIST="$ROOT/dist"
 STAGE_NAME="cub_volmap-$VERSION"
 STAGE="$DIST/$STAGE_NAME"
 TARBALL="$DIST/cub_volmap-$VERSION-linux-x86_64.tar.gz"
+BARE="$DIST/cub_volmap"
 NOTES="$DIST/RELEASE_NOTES-$VERSION.md"
 
 for f in LICENSE NOTICE README.md docs/usage.md third_party/cubrid_headers/HEADER_SOURCE.txt; do
@@ -96,12 +110,17 @@ if [ -n "$DEFAULT_VER" ] && [ "$DEFAULT_VER" != "$VERSION" ]; then
   echo "release: note: build_standalone.sh default version is $DEFAULT_VER, releasing $VERSION" >&2
 fi
 
-rm -rf "$STAGE" "$TARBALL" "$TARBALL.sha256" "$NOTES"
+rm -rf "$STAGE" "$TARBALL" "$TARBALL.sha256" "$BARE" "$BARE.sha256" "$NOTES"
 mkdir -p "$STAGE/docs"
 
-echo "== 1. build (VOLMAP_VERSION=$VERSION)"
-VOLMAP_VERSION="$VERSION" OUT="$STAGE/cub_volmap" sh "$SELF/build_standalone.sh"
 BIN="$STAGE/cub_volmap"
+if [ "$GLIBC" -eq 1 ]; then
+  echo "== 1. build (VOLMAP_VERSION=$VERSION, --glibc: tools/build_standalone.sh)"
+  VOLMAP_VERSION="$VERSION" OUT="$BIN" sh "$SELF/build_standalone.sh"
+else
+  echo "== 1. build (VOLMAP_VERSION=$VERSION, musl static: tools/build_musl.sh)"
+  VOLMAP_VERSION="$VERSION" OUT="$BIN" sh "$SELF/build_musl.sh"
+fi
 
 echo "== 2. binary checks"
 VER_LINE=$("$BIN" --version)
@@ -111,15 +130,24 @@ case "$VER_LINE" in
 esac
 "$BIN" --help >/dev/null 2>&1 || { echo "release: --help failed" >&2; exit 1; }
 echo "  ok  --help"
-if ldd "$BIN" 2>&1 | grep -qE "not a dynamic executable|statically linked"; then
-  echo "  ok  fully static (no glibc requirement)"
-else
+if readelf -l "$BIN" 2>/dev/null | grep -q INTERP; then
   if [ "$ALLOW_DYNAMIC" -eq 1 ]; then
     echo "  warning: glibc-dynamic binary accepted (--allow-dynamic)" >&2
   else
-    echo "release: binary is not fully static; install glibc-static/libstdc++-static or pass --allow-dynamic" >&2
+    echo "release: binary is not static (has PT_INTERP); install glibc-static/libstdc++-static or pass --allow-dynamic" >&2
     exit 1
   fi
+else
+  echo "  ok  static (no PT_INTERP, no shared library)"
+fi
+if readelf -n "$BIN" 2>/dev/null | grep -q NT_GNU_ABI_TAG; then
+  if [ "$GLIBC" -eq 1 ]; then
+    echo "  warning: NT_GNU_ABI_TAG present - kernel >= 3.2 required (--glibc build)" >&2
+  else
+    echo "release: NT_GNU_ABI_TAG present - this is not a musl build" >&2; exit 1
+  fi
+else
+  echo "  ok  no NT_GNU_ABI_TAG (no kernel floor: RHEL/CentOS 6+)"
 fi
 if command -v strip >/dev/null 2>&1; then
   strip "$BIN"
@@ -149,6 +177,13 @@ fi
 SHA=$(cut -d' ' -f1 "$TARBALL.sha256")
 echo "  ok  $TARBALL ($(wc -c < "$TARBALL") bytes)"
 echo "  ok  sha256 $SHA"
+# The bare binary as a second asset: one curl, chmod, run.
+cp "$BIN" "$BARE"
+chmod 0755 "$BARE"
+( cd "$DIST" && sha256sum "$(basename "$BARE")" > "$BARE.sha256" )
+BARE_SHA=$(cut -d' ' -f1 "$BARE.sha256")
+echo "  ok  $BARE ($(wc -c < "$BARE") bytes)"
+echo "  ok  sha256 $BARE_SHA"
 
 echo "== 4. release notes"
 HDR_SHA=$(awk -F= '/^COMMIT_SHA=/{print $2; exit}' "$ROOT/third_party/cubrid_headers/HEADER_SOURCE.txt")
@@ -170,27 +205,37 @@ Read-only, zero-lock visualizer and inspector for CUBRID volume files.
 - CUBRID volume layouts: $SUPPORTED (out-of-range versions open best-effort with exit code 3)
 - Built against vendored CUBRID develop headers: commit \`$HDR_SHA\` ($HDR_DATE, engine $HDR_ENGINE)
 
+## Install
+
+One static Linux x86-64 binary. No library to install; runs on RHEL/CentOS 6 (kernel 2.6.32) and every later distribution.
+
+\`\`\`sh
+# binary only
+curl -LO https://github.com/${GITHUB_REPOSITORY:-CUBRID/cubrid-contrib}/releases/download/$TAG/cub_volmap
+chmod +x cub_volmap && ./cub_volmap --version
+# $VER_LINE
+
+# binary + docs
+curl -LO https://github.com/${GITHUB_REPOSITORY:-CUBRID/cubrid-contrib}/releases/download/$TAG/$(basename "$TARBALL")
+tar xzf $(basename "$TARBALL") && $STAGE_NAME/cub_volmap --version
+\`\`\`
+
 ## Assets
 
 | File | Contents |
 |---|---|
-| \`$(basename "$TARBALL")\` | static Linux x86-64 binary \`cub_volmap\`, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt |
-| \`$(basename "$TARBALL").sha256\` | SHA-256 checksum |
+| \`cub_volmap\` | the binary alone (static, musl) |
+| \`$(basename "$TARBALL")\` | the same binary with LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt |
+| \`cub_volmap.sha256\`, \`$(basename "$TARBALL").sha256\` | SHA-256 checksums (\`sha256sum -c <file>.sha256\`) |
 
 ### SHA-256
 
 \`\`\`
+$BARE_SHA  cub_volmap
 $SHA  $(basename "$TARBALL")
 \`\`\`
 
-\`\`\`sh
-sha256sum -c $(basename "$TARBALL").sha256
-tar xzf $(basename "$TARBALL")
-$STAGE_NAME/cub_volmap --version
-# $VER_LINE
-\`\`\`
-
-The binary is fully static (no glibc or libstdc++ requirement) and needs only read access to the volume files; it never connects to cub_server.
+The binary needs only read access to the volume files; it never connects to cub_server.
 EOF
 echo "  ok  $NOTES (fill in the Changes section)"
 
@@ -201,12 +246,12 @@ Tag and push (if not done yet):
   git push origin $TAG
 
 Create the GitHub release as a draft, then edit the Changes section and publish:
-  gh release create $TAG "$TARBALL" "$TARBALL.sha256" \\
+  gh release create $TAG "$BARE" "$BARE.sha256" "$TARBALL" "$TARBALL.sha256" \\
      --draft --title "cub_volmap $VERSION" --notes-file "$NOTES"
 EOF
 if [ "$PUBLISH" -eq 1 ]; then
   command -v gh >/dev/null 2>&1 || { echo "release: gh not found" >&2; exit 1; }
   gh auth status >/dev/null 2>&1 || { echo "release: gh is not authenticated (gh auth login)" >&2; exit 1; }
-  gh release create "$TAG" "$TARBALL" "$TARBALL.sha256" --draft --title "cub_volmap $VERSION" --notes-file "$NOTES"
+  gh release create "$TAG" "$BARE" "$BARE.sha256" "$TARBALL" "$TARBALL.sha256" --draft --title "cub_volmap $VERSION" --notes-file "$NOTES"
   echo "  ok  draft release $TAG created"
 fi

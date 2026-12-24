@@ -301,22 +301,46 @@ cub_volmap /path/to/olddb_vinf                          # 서버 없는 장비�
 - **외부 소스 빌드**: `SRC=/path/to/cubrid-src sh tools/build_standalone.sh` (`BUILD` 미지정 시 `$SRC/build_release` 사용, `config.h` 가 없으면 stderr 안내 후 내장 `gen/`·`stub/` 폴백). 내장 기준 커밋과 호환되는 CUBRID 11.5 (`develop`) 소스 전용이며 `11.4` 이하 소스에서는 컴파일되지 않는다.
 - **버전·출처 확인 (`--version`)**: 기본 빌드는 `cub_volmap 0.7 (headers: <해시12자>, CUBRID <버전>, vendored; supported volumes: <최소>-<최대>)`, 외부 소스는 `external SRC` 로 표시한다. 지원 범위는 `src/storage/VolumeLayout.cpp` 의 단일 목록(`kSupportedVersions[]`)에서 산출하며, 내장 기준 헤더는 `CUBRID/cubrid` `develop` 의 특정 커밋(`third_party/cubrid_headers/HEADER_SOURCE.txt`)에 고정돼 있다.
 
-### 릴리스 (GitHub Releases)
+### 바이너리 받기 (GitHub Releases)
+
+릴리스마다 바이너리는 하나다. musl 로 정적 링크한 파일이라 설치할 라이브러리가 없고, 커널 버전 하한(`NT_GNU_ABI_TAG`)도 없어 **RHEL/CentOS 6 (커널 2.6.32)** 부터 최신 배포판까지 같은 파일이 그대로 돈다. 어느 OS 에서 받든 상관없고, 받은 파일을 필요한 장비로 복사하면 된다.
+
+```sh
+# 최신 릴리스: 가장 새 cub_volmap-v* 태그를 찾아 바이너리만 받는다
+TAG=$(curl -fsSL https://api.github.com/repos/CUBRID/cubrid-contrib/releases | grep -o '"tag_name": *"cub_volmap-v[^"]*"' | head -1 | cut -d'"' -f4)
+curl -LO https://github.com/CUBRID/cubrid-contrib/releases/download/$TAG/cub_volmap
+chmod +x cub_volmap && ./cub_volmap --version
+
+# 선택: 체크섬 확인 (.sha256 이 각 산출물 옆에 있다)
+curl -LO https://github.com/CUBRID/cubrid-contrib/releases/download/$TAG/cub_volmap.sha256
+sha256sum -c cub_volmap.sha256
+
+# 바이너리 + LICENSE·NOTICE·문서
+V=${TAG#cub_volmap-v}
+curl -LO https://github.com/CUBRID/cubrid-contrib/releases/download/$TAG/cub_volmap-$V-linux-x86_64.tar.gz
+tar xzf cub_volmap-$V-linux-x86_64.tar.gz && cub_volmap-$V/cub_volmap --version
+```
+
+특정 버전은 조회 대신 `TAG=cub_volmap-v<X.Y>` 를 직접 넣는다. `wget` 도 같고, 브라우저로 [릴리스 페이지](https://github.com/CUBRID/cubrid-contrib/releases)에서 받아도 된다. CentOS 6 의 오래된 `curl` 이 GitHub(TLS 1.2 필수)에 접속하지 못하면 다른 장비에서 받아 `scp` 로 옮긴다.
+
+### 릴리스 만들기 (유지보수자)
 
 | 항목 | 규칙 |
 |---|---|
 | 태그 | `cub_volmap-v<X.Y[.Z]>` (예 `cub_volmap-v0.7`). 태그의 버전이 `VOLMAP_VERSION` 으로 빌드에 전달되어 `--version` 에 표시된다 |
-| 산출물 | `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (정적 바이너리, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt) 와 `.sha256` |
-| 릴리스 노트 | `RELEASE_NOTES-<X.Y>.md` 자동 생성(내장 헤더 커밋·지원 범위·체크섬). **Changes** 절은 게시 전에 직접 적는다 |
-| 바이너리 요건 | 완전 정적 링크(glibc·libstdc++ 불요), Linux x86-64, 커널 3.2 이상 |
+| 산출물 | `cub_volmap` (바이너리 단독) 과 `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (바이너리, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt), 각각 `.sha256` 동반 |
+| 릴리스 노트 | `RELEASE_NOTES-<X.Y>.md` 자동 생성(설치 명령·내장 헤더 커밋·지원 범위·체크섬). **Changes** 절은 게시 전에 직접 적는다 |
+| 바이너리 요건 | `tools/build_musl.sh` 의 musl 정적 링크. `PT_INTERP` 없음, `NT_GNU_ABI_TAG` 없음(커널 하한 없음), x86-64 기본 ISA. 둘 중 하나라도 어긋나면 `release.sh` 가 실패한다 |
 
 ```sh
-sh tools/release.sh 0.7              # 정적 빌드 → --version/--help/정적 확인 → strip → dist/ 에 tar.gz·.sha256·노트
+sh tools/release.sh 0.7              # musl 정적 빌드 → --version/--help/정적·ABI 태그 확인 → strip → dist/ 에 바이너리·tar.gz·.sha256·노트
 git tag -a cub_volmap-v0.7 -m "cub_volmap 0.7" && git push origin cub_volmap-v0.7
 sh tools/release.sh 0.7 --publish    # gh 인증 상태에서 초안(draft) 릴리스 생성. 워크플로가 대신 만들어도 된다
 ```
 
-`tools/ci/cub_volmap-release.yml` 은 모노레포 루트 `.github/workflows/` 에 복사해 쓰는 GitHub Actions 워크플로다. 도구 디렉터리를 건드리는 PR 은 빌드·CLI 스모크 검사만, `cub_volmap-v*` 태그 푸시는 Rocky Linux 8 컨테이너에서 빌드해 초안 릴리스를 만들고, `workflow_dispatch` 는 지정 버전을 패키징만 한다. 정적 바이너리가 아니면 스크립트가 실패한다(`--allow-dynamic` 으로만 허용).
+`tools/build_musl.sh` 는 `x86_64-linux-musl-g++` 를 `$CXX`, `PATH`, `/opt/x86_64-linux-musl-cross` 순으로 찾고, 없으면 musl.cc 크로스 툴체인을 그 디렉터리에 내려받아 스크립트에 고정된 SHA-256 으로 검증한다. `sh tools/release.sh 0.7 --glibc` 는 호스트 `g++` 의 glibc 정적 빌드를 쓰는 개발용 경로다(커널 3.2 이상 필요, 릴리스에는 쓰지 않는다).
+
+`tools/ci/cub_volmap-release.yml` 은 모노레포 루트 `.github/workflows/` 에 복사해 쓰는 GitHub Actions 워크플로다. 도구 디렉터리를 건드리는 PR 은 musl 빌드·`centos:6` 컨테이너 실행·CLI 스모크 검사를 하고, `cub_volmap-v*` 태그 푸시는 같은 검사 뒤 초안 릴리스를 만들며, `workflow_dispatch` 는 지정 버전을 패키징만 한다.
 
 ### 지원 CUBRID 버전
 

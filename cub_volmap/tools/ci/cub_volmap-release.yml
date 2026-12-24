@@ -1,0 +1,174 @@
+# cub_volmap - GitHub Actions: build check on pull requests, GitHub Release on tags.
+#
+# This file lives in the tool tree so it travels with the code; copy it to the
+# repository root as .github/workflows/cub_volmap-release.yml (cubrid-contrib is
+# a monorepo, workflows must be at the root). TOOL_DIR below is the tool's
+# directory inside the repository.
+#
+# Triggers
+#   pull_request touching the tool  -> build + warning-0 + CLI checks only (artifact kept 7 days)
+#   push of tag cub_volmap-v<X.Y[.Z]> -> build, package, create a DRAFT release with
+#                                        the bare binary, the tarball, their .sha256
+#                                        and generated notes; edit the Changes
+#                                        section and publish by hand
+#   workflow_dispatch                -> build + package for the given version, no release
+#
+# The release binary is compiled with pinned clang-22 and linked statically against
+# LLVM runtimes (libc++, libc++abi, libunwind, compiler-rt) and musl built from pinned
+# official sources (tools/build_release.sh). Zero GNU runtime objects, no PT_INTERP,
+# and no NT_GNU_ABI_TAG kernel floor. The centos:6 container step only checks that the
+# binary runs without shared libraries in an old distro userspace (the container shares
+# the runner's host kernel; actual RHEL/CentOS 6 / kernel 2.6.32 runtime is unverified).
+name: cub_volmap release
+
+on:
+  push:
+    tags:
+      - 'cub_volmap-v*'
+  pull_request:
+    paths:
+      - 'cub_volmap/**'
+      - '.github/workflows/cub_volmap-release.yml'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build (e.g. 0.7). Packages only; no release is created.'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TOOL_DIR: cub_volmap
+  CLANG_MAJOR: '22'
+  VOLMAP_CACHE_DIR: /tmp/cub_volmap-toolchain
+
+jobs:
+  build:
+    name: Build static binary (clang + LLVM + musl)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          case "${GITHUB_EVENT_NAME}" in
+            push)
+              v="${GITHUB_REF_NAME#cub_volmap-v}" ;;
+            workflow_dispatch)
+              v="${INPUT_VERSION}" ;;
+            *)
+              v="0.0.0-pr${PR_NUMBER}" ;;
+          esac
+          if [[ "$v" == *$'\n'* || "$v" == *$'\r'* ]] || ! [[ "$v" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid version input" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "building cub_volmap $v"
+
+      - name: Install pinned clang-${{ env.CLANG_MAJOR }}, cmake, and ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release cmake ninja-build xz-utils
+          if ! command -v "clang-${CLANG_MAJOR}" >/dev/null 2>&1; then
+            codename="$(lsb_release -cs)"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${CLANG_MAJOR} main" \
+              | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "clang-${CLANG_MAJOR}" "lld-${CLANG_MAJOR}"
+          fi
+          "clang++-${CLANG_MAJOR}" --version
+
+      - name: Cache pinned musl and LLVM runtime toolchain
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VOLMAP_CACHE_DIR }}
+          key: volmap-non-gnu-tc-clang${{ env.CLANG_MAJOR }}-${{ hashFiles(format('{0}/tools/build_release.sh', env.TOOL_DIR)) }}
+
+      - name: Build, check and package (tools/release.sh -> tools/build_release.sh)
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          CC: clang-${{ env.CLANG_MAJOR }}
+          CXX: clang++-${{ env.CLANG_MAJOR }}
+        run: |
+          cd "$TOOL_DIR"
+          sh tools/release.sh "$VERSION"
+
+      - name: Verify 0 compiler warnings on dev (g++) and release (clang++-${{ env.CLANG_MAJOR }})
+        shell: bash
+        env:
+          CC: clang-${{ env.CLANG_MAJOR }}
+          CXX: clang++-${{ env.CLANG_MAJOR }}
+        run: |
+          cd "$TOOL_DIR"
+          sh tools/check-build-warnings.sh
+
+      - name: Run the release binary in a CentOS 6 container
+        shell: bash
+        run: |
+          cd "$TOOL_DIR"
+          docker run --rm -v "$PWD/dist:/dist:ro" centos:6 /dist/cub_volmap --version
+          docker run --rm -v "$PWD/dist:/dist:ro" centos:6 sh -c '/dist/cub_volmap --plain /no/such/volume; test $? -eq 1'
+
+      - name: Offline smoke test (host g++ build, CLI only)
+        shell: bash
+        run: |
+          cd "$TOOL_DIR"
+          sh tools/smoke-test.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cub_volmap-${{ steps.ver.outputs.version }}
+          path: |
+            ${{ env.TOOL_DIR }}/dist/cub_volmap
+            ${{ env.TOOL_DIR }}/dist/cub_volmap.sha256
+            ${{ env.TOOL_DIR }}/dist/*.tar.gz
+            ${{ env.TOOL_DIR }}/dist/*.tar.gz.sha256
+            ${{ env.TOOL_DIR }}/dist/RELEASE_NOTES-*.md
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
+          if-no-files-found: error
+
+  release:
+    name: Create draft GitHub Release
+    needs: build
+    permissions:
+      contents: write
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cub_volmap-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cub_volmap-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -eu
+          ls -l dist
+          ASSETS="dist/cub_volmap dist/cub_volmap.sha256 dist/*.tar.gz dist/*.tar.gz.sha256"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME exists - uploading assets only"
+            gh release upload "$GITHUB_REF_NAME" $ASSETS --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" $ASSETS \
+              --draft --title "cub_volmap $VERSION" \
+              --notes-file dist/RELEASE_NOTES-"$VERSION".md \
+              --repo "$GITHUB_REPOSITORY"
+          fi

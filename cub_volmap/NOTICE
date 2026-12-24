@@ -1,0 +1,79 @@
+cub_volmap — CUBRID volume file mapping viewer
+=============================================
+
+Copyright 2016 CUBRID Corporation
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+유래 / Provenance
+-----------------
+
+1. src/ondisk/storage_ondisk_layout.hpp 는 CUBRID 엔진 소스(src/storage/disk_manager.c,
+   src/storage/file_manager.h, src/storage/file_manager.c, src/storage/slotted_page.h,
+   src/storage/oos_file.hpp)의 온디스크 구조체 정의를 모은 사본입니다.
+   엔진 코드의 사본이므로 원본 저작권 표기(Copyright 2008 Search Solution Corporation,
+   Copyright 2016 CUBRID Corporation, Apache-2.0)를 그대로 유지합니다.
+
+   사본이므로 엔진에서 구조체가 바뀌어도 컴파일 단계에서 드러나지 않습니다.
+   기준 커밋 변경 시 tools/update-headers.sh --check 및 README.md 절차로
+   원본 파일 변경 여부를 확인합니다.
+
+2. third_party/cubrid_headers/ 구성 (기준 커밋은 HEADER_SOURCE.txt 참고):
+   - include/, src/: CUBRID/cubrid 에서 가져온 Apache-2.0 공식 헤더 16개 원본
+   - gen/config.h, gen/version.h: 독립 빌드(Linux x86-64)용 생성 헤더 (원본 아님)
+   - stub/numeric_opfunc.h, stub/sha1.h: 링크 미사용 선언용 최소 스텁 헤더 (원본 아님)
+
+링크 방식 / Linking
+-------------------
+
+빌드 산출물(cub_volmap)의 링크 방식은 사용한 빌드 스크립트와 빌드 호스트에 따라 다르며,
+빌드 끝에 어느 쪽인지 출력됩니다(직접 확인: ldd cub_volmap, readelf -p .comment cub_volmap).
+
+  clang + LLVM 런타임 + musl 정적 릴리스 (tools/build_release.sh, 공식 릴리스 유일 경로)
+    핀 고정된 공식 소스에서 빌드한 아래 구성요소만 정적 링크되며 GNU 런타임 오브젝트
+    (libstdc++, libgcc, libgcc_eh, GCC crtbegin/crtend)는 0건입니다.
+    - musl 1.2.6 (libc.a, crt1.o, crti.o, crtn.o):
+      MIT License (https://musl.libc.org/, LICENSES/musl-COPYRIGHT)
+    - LLVM 22.1.8 (libc++.a, libc++abi.a, libunwind.a, libclang_rt.builtins-x86_64.a,
+      clang_rt.crtbegin-x86_64.o, clang_rt.crtend-x86_64.o):
+      Apache License v2.0 with LLVM Exceptions (https://llvm.org/, LICENSES/llvm-LICENSE.TXT)
+      * libcxxabi, libunwind, compiler-rt 는 동일 Apache-2.0 with LLVM Exceptions 및
+        레거시 UIUC/MIT 이중 라이선스 블록을 포함합니다(compiler-rt 는 저작권 연도 2009-2015).
+    glibc 는 링크되지 않습니다. 빌드 시 호스트의 Linux 커널 UAPI 헤더(linux, asm,
+    asm-generic)만 sysroot 에 연결해 사용합니다.
+
+  glibc 완전 정적 (tools/build_standalone.sh + glibc-static, tools/release.sh --glibc)
+    개발용 경로이며 공식 릴리스 산출물이 아닙니다. glibc(LGPL-2.1)가 정적 링크되므로,
+    이 산출물을 제3자에게 재배포할 경우 LGPL-2.1 §6(재링크 가능 수단 제공 등) 및
+    LGPL-2.1 라이선스 전문 동봉 의무가 따릅니다.
+
+  glibc 동적 폴백 (glibc-static 미설치 시 tools/build_standalone.sh)
+    개발용 경로입니다. 실행 시점에 대상 시스템의 glibc 를 동적 링크하며, 빌드 호스트의
+    glibc 이상이 필요합니다.
+
+Third-party
+-----------
+
+- third_party/cubrid_headers/: CUBRID 프로젝트의 Apache-2.0 헤더 16개 및 독립 빌드용
+  생성·스텁 헤더 4개.
+- 공식 릴리스 바이너리(tools/build_release.sh):
+  - musl 1.2.6 — MIT License, Copyright © 2005-2020 Rich Felker, et al.
+    (원본: https://musl.libc.org/releases/musl-1.2.6.tar.gz, 동봉: LICENSES/musl-COPYRIGHT)
+    체크섬 교차 확인: Buildroot package/musl/musl.hash(PGP 서명 검증), Void Linux srcpkgs/musl/template,
+    Gentoo sys-libs/musl/Manifest 및 Alpine main/musl/APKBUILD.
+  - LLVM 22.1.8 (libc++, libc++abi, libunwind, compiler-rt) — Apache License v2.0
+    with LLVM Exceptions
+    (원본: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/llvm-project-22.1.8.src.tar.xz,
+    동봉: LICENSES/llvm-LICENSE.TXT)
+    체크섬 교차 확인: GitHub Releases API digest(llvmorg-22.1.8) 및 Gentoo llvm-core/llvm/Manifest.
+- 그 밖의 외부 소스 코드는 저장소에 포함하지 않습니다.

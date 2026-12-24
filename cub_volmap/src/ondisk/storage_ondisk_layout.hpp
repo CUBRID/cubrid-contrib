@@ -1,4 +1,5 @@
 /*
+ * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,6 +25,7 @@
  *   - src/storage/slotted_page.h  (SPAGE_HEADER, SPAGE_SLOT)
  *   - src/storage/disk_manager.c  (DISK_VOLUME_HEADER, DISK_RECV_LINK_PERM_VOLUME)
  *   - src/storage/file_manager.c  (FILE_HEADER, FILE_EXTENSIBLE_DATA)
+ *   - src/storage/heap_file.c     (HEAP_CHAIN, HEAP_PAGE_FLAG_BESTSPACE)
  *   - src/storage/oos_file.hpp    (OOS_RECORD_HEADER)
  *
  * These definitions are copied verbatim so read-only utilities can interpret volume files without a full engine build.
@@ -32,6 +34,8 @@
 
 #ifndef _STORAGE_ONDISK_LAYOUT_HPP_
 #define _STORAGE_ONDISK_LAYOUT_HPP_
+
+#include <cstddef>
 
 #include "storage_common.h"
 #include "log_lsa.hpp"
@@ -177,12 +181,11 @@ struct spage_header
   int reserved1;
   int flags;			/* Page flags: Always SPAGE_HEADER_FLAG_NONE, not currently used */
   unsigned int is_saving:1;	/* True if saving is need for recovery (undo) */
-  unsigned int need_update_best_hint:1;	/* True if we should update best pages hint for this page */
 
   /* The followings are reserved for future use. */
   /* SPAGE_HEADER should be 8 bytes aligned. Packing of bit fields depends on compiler's behavior. It's better to use
    * 4-bytes type in order not to be affected by the compiler. */
-  unsigned int reserved_bits:30;
+  unsigned int reserved_bits:31;
 };
 
 /* 4-byte disk storage slot design */
@@ -303,24 +306,6 @@ struct file_header
    * page of user page table. Newly allocated page is appended here. */
   VPID vpid_last_user_page_ftab;
 
-  /* cache last file_numerable_find_nth page and index of its entry. used as an optimization for external sort files.
-   * the extensible hash case is not interesting for this optimization (because they are usually small files and because
-   * the access pattern is less predictable.
-   * the usual pattern external sort files is find nth, find nth+1, find nth+2 and so on. so we can cache the page and
-   * index of its first entry from last search to predict where the next file_numerable_find_nth will land.
-   *
-   * how it works:
-   * cache last search location for file_numerable_find_nth by saving user page table page VPID and index of first entry
-   * in page. next search will probably land in the same page (and it will just need to get to the right offset).
-   * if a page is deallocated, the cached location is reset (this is just a safe-guard since external sort does not
-   * deallocate pages currently.
-   * if a page is allocated, since it is appended at the end, will not affect the cached search location. current thread
-   * is actually the only one accessing the file so it can change it safely without promoting to write latch. to avoid
-   * safe-guards, we won't set the page dirty (it is hot anyway and likely to remain in memory).
-   */
-  VPID vpid_find_nth_last;
-  int first_index_find_nth_last;
-
   /* reserved area for future extension */
   INT32 reserved0;
   INT32 reserved1;
@@ -357,5 +342,35 @@ struct oos_record_header
   LOG_LSA next_chunk_stamp;	/* identity stamp of the next chunk, or NULL_LSA if this is the last */
   LOG_LSA identity_stamp;	/* identity stamp of this chunk */
 };
+
+/************************************************************************/
+/* Heap page chain header (from src/storage/heap_file.c)                */
+/************************************************************************/
+
+#define HEAP_PAGE_FLAG_BESTSPACE 0x00000001
+
+typedef struct heap_chain HEAP_CHAIN;
+struct heap_chain
+{				/* Double-linked */
+  /* the first must be class_oid */
+  OID class_oid;
+  VPID prev_vpid;		/* Previous page */
+  VPID next_vpid;		/* Next page */
+  MVCCID max_mvccid;		/* Max MVCCID of any MVCC operations in page. */
+  INT32 flags;			/* Flags for heap page. High 2 bits are used for vacuum state. */
+};
+
+static_assert (sizeof (HEAP_CHAIN) == 40, "HEAP_CHAIN on-disk size must be 40 bytes");
+static_assert (offsetof (HEAP_CHAIN, flags) == 32, "HEAP_CHAIN::flags offset must be 32 bytes");
+
+typedef struct heap_hdr_stats_prefix HEAP_HDR_STATS_PREFIX;
+struct heap_hdr_stats_prefix
+{
+  OID class_oid;
+  VFID ovf_vfid;
+};
+
+static_assert (offsetof (HEAP_HDR_STATS_PREFIX, ovf_vfid) == 8, "HEAP_HDR_STATS::ovf_vfid offset must be 8 bytes");
+static_assert (sizeof (HEAP_HDR_STATS_PREFIX) == 16, "HEAP_HDR_STATS_PREFIX size must be 16 bytes");
 
 #endif /* _STORAGE_ONDISK_LAYOUT_HPP_ */

@@ -57,7 +57,7 @@ cub_volmap [옵션] <database-name | vinf-path | volume-file>
   -f, --full           1칸=1페이지(16KB), 줄 수 무제한
   -m, --residency      배경색 = OS 페이지캐시 상주 (mmap+mincore). 볼륨 파일의 소유자·쓰기 권한자·root 가 아니면
                        커널이 mincore 에 가짜 값(전부 상주)을 주므로 "resident unknown" 으로 표시한다 (`--format=json` 에서는 지원되지 않아 stderr 로 스킵 안내)
-  -B, --bufmap=FILE    (선택) 배경색 = cub_server 버퍼풀 상주(청록)/미반영(자주: dirty 또는 flushing) — `cub_top --bcb-dump FILE` 스냅샷 필요(cub_top 없이도 나머지 기능은 모두 독립 동작).
+  -B, --bufmap=FILE    (선택) 배경색 = cub_server 버퍼풀 상주(청록)/미반영(자주: dirty 또는 flushing) — `cub_top --bcb-dump FILE` 스냅샷 필요(`cub_top` 은 PR #7 미병합 상태, 없어도 나머지 기능은 모두 독립 동작).
                        인터랙티브는 b 토글, 틱(--tick)·r 마다 파일 변경 시 자동 재읽기(파일 삭제 시 `ENOENT` 를 감지해 잔존 오버레이 제거, 읽기 후 `POSIX_FADV_DONTNEED` 로 OS 캐시 오염 최소화, 볼륨 확장 시 자동 재매핑, 스캔·새로고침 완료 시 freed 재계산; 초기 스캔 중엔 freed 숨김).
                        db 이름 불일치 스냅샷은 거부(DB 이름·`<db>_vinf`·볼륨 파일 직접 지정 어느 쪽이든 확정한 DB 이름으로 대조)
       --deep           전수 스캔: 레코드 밀도·포워딩 비율 (+ TUI 패널 L0 del/dead 집계).
@@ -87,7 +87,14 @@ cub_volmap [옵션] <database-name | vinf-path | volume-file>
       --temp-path=DIR  temp 볼륨을 이 디렉터리에서도 찾는다 (기본: cubrid.conf 의 temp_volume_path, 없으면 DB 디렉터리)
       --version        도구 버전과 빌드에 쓰인 엔진 헤더 출처(커밋 해시·버전·경로) 출력
   -h, --help           도움말
-  -o, --output-file=F  파일 저장 (자동 plain; DB 열기·`-V`·탐색·`--deep` 검증 성공 뒤 열며, 입력 볼륨·로그·`vinf`·입력 스냅샷 등과 같은 파일(심볼릭/하드 링크 포함)이면 자르지 않고 거부해 오류 종료코드 1. 쓰기·플러시·닫기 실패 시 종료코드 1)
+  -o, --output-file=F  파일 저장 (자동 plain; DB 열기·`-V`·탐색·`--deep` 검증 성공 뒤 `O_TRUNC` 없이 열어 `fstat` 재검증 후 일반 파일만 절단한다.
+                       거부 조건(모두 종료코드 1, 기존 파일 미절단·미생성):
+                       ① `-V` 필터와 무관하게 DB 에 속한 파일·예약 파일명(볼륨·`_vinf`·`_bkvinf`·`_lginf`·`_lgat`·`_dwb`·`_lgar*`·`_t<숫자>`·`_x<숫자>`·`_keys`·`_bk<숫자>*`·`*__lock`, 대소문자 무시) — `baseDir`·분리 로그 디렉터리·`temp_volume_path`/`--temp-path`·`tde_keys_file_path`·`ha_copy_log_base/<db>_*` 포함
+                       ② 입력 인자·`-B` 스냅샷·`databases.txt` 와 같은 `(dev, ino)` (상대경로·심볼릭/하드 링크·부모 디렉터리 링크·댕글링 링크 대상 포함)
+                       ③ 블록 장치, 디렉터리, 빈 경로, 끝의 `/`
+                       ④ 보호 대상 `vinf` 읽기 실패 또는 비-권한 디렉터리/`stat` 실패(fail-closed). 단, 목록/stat 이 `EACCES`/`EPERM` 인 보호 디렉터리가 있을 때는 (a) 심볼릭 링크를 모두 푼 출력 부모 디렉터리가 어떤 보호 디렉터리도 아니고(목록 미확인 보호 디렉터리 안으로의 출력은 파일명과 무관하게 전부 거부), (b) 기존 출력 파일이 있으면 링크 수가 1(`st_nlink == 1`)이며, (c) 열어 둔 볼륨·`_vinf`·`_lgat` 장치·inode 대조를 모두 통과하는 경우에만 미확인 디렉터리 경고와 함께 `-o` 를 허용한다.
+                       오류 문구 예: `volmap: refusing to overwrite input/database file ...`, `volmap: refusing to overwrite/create database file ... in protected directory ...`, `volmap: refusing to write output '...' inside protected directory '...' (protected directory listing incomplete)`, `volmap: refusing to overwrite hard-linked output file ...`, `volmap: refusing to write output to block device ...`.
+                       문자 장치(`/dev/null`, `/dev/stdout`)와 FIFO(파이프)는 절단 없이 허용. 쓰기·플러시·닫기 실패 시 종료코드 1)
   -i, --interactive    전체화면 브라우저
 ```
 
@@ -116,11 +123,11 @@ JSON(`server`·`maintenance`·`disk`)에 적히고, 인터랙티브에서는 2�
 | 신호 | 어떻게 아는가 | 인터랙티브·게이트 동작 |
 |---|---|---|
 | 보류 게이트 (`gateActive`) | `gateActive = deep \|\| (autoRefresh && (residency \|\| bufmap))` — 스캔·새로고침 일시정지(`hold_`)와 1초 주기 `ProcessMonitor::scan` 은 `gateActive` 일 때만 동작한다 (`DiskIoMonitor` 는 항상 유지). `a`·`m`·`b` 토글 시 즉시 1회 재판정 | 게이트가 꺼져 있으면 고아 `cub_server` 나 유틸리티가 있어도 스캔을 멈추지 않고 `⏸ ... paused` 대신 정보성 `server: ...` 만 표시. 배치 `--deep` 은 보류 사유가 있으면 stderr 경고 후 deep 스캔을 건너뛴다 |
-| 유틸리티 실행 중 (`backupdb`·`restoredb`·`checkdb`·`compactdb`·`vacuumdb`·`loaddb`·`unloaddb`·`addvoldb`·`optimizedb`·`copydb`·`deletedb`·`renamedb`·`diagdb`) | `cubrid`/`cub_admin <유틸> … <db>` 명령줄(`-D`/`-u`/`-p`/`-o` 등 값을 받는 옵션의 인자는 건너뛰고 위치 인자가 DB 이름과 정확히 일치하거나 `<db>@<host>` 형태일 때만 매칭 — `-u demodb otherdb` 오탐 방지·`checkdb demodb@localhost` 포함). 어느 계정이든 읽을 수 있다. 엔진은 "백업 중"을 메모리에만 두고 로그 헤더에 적지 않으므로 이 프로세스가 서버 밖의 유일한 표시다 | `gateActive` 일 때 헤더에 `⏸ backupdb running (pid, 경과) - scan/refresh paused, r = continue` 를 띄우고 초기 스캔과 자동 새로고침을 멈춘다. `r` 을 누르면 그 실행이 끝날 때까지 무시하고 계속한다. 끝나면 1초 안에 알아채고 스스로 재개한다 |
+| 유틸리티 실행 중 (`backupdb`·`restoredb`·`checkdb`·`compactdb`·`vacuumdb`·`loaddb`·`unloaddb`·`addvoldb`·`optimizedb`·`copydb`·`deletedb`·`renamedb`·`diagdb`) | `cubrid`/`cub_admin <유틸> … <db>` 명령줄(각 유틸리티가 값을 받는 옵션의 인자만 건너뛰고 위치 인자가 DB 이름과 정확히 일치하거나 `<db>@<host>` 형태일 때만 매칭 — 예: `loaddb -u demodb otherdb` 오탐 방지, `compactdb -d demodb`·`restoredb -p demodb`·`checkdb demodb@localhost` 감지). 어느 계정이든 읽을 수 있다. 엔진은 "백업 중"을 메모리에만 두고 로그 헤더에 적지 않으므로 이 프로세스가 서버 밖의 유일한 표시다 | `gateActive` 일 때 헤더에 `⏸ backupdb running (pid, 경과) - scan/refresh paused, r = continue` 를 띄우고 초기 스캔과 자동 새로고침을 멈춘다. `r` 을 누르면 그 실행이 끝날 때까지 무시하고 계속한다. 끝나면 1초 안에 알아채고 스스로 재개한다 |
 | 서버 마스터 미등록 | `cub_server <db>` 프로세스는 있는데 `/proc/net/unix` 에 그 pid 의 `cubrid_tcp_setup_server<pid>` 가 없다. 서버는 `boot_restart_server`(재시작 복구 포함)를 마친 뒤에야 `css_init` 으로 마스터에 등록하고 이 소켓을 열며, 파일은 지워지지만 이름은 서버가 사는 동안 소켓 표에 남는다. **11.1 이상만** — 그 전 릴리스는 이 소켓 이름이 임시 난수(CBRD-23914 이전)라 등록을 볼 수 없다. 로그의 릴리스가 11.1 미만이면 이 판정을 쓰지 않고 `running, unverified` 로 적으며 멈추지 않는다(`/proc/net/unix` 를 읽을 수 없는 환경에서도 `running, unverified` 로 처리해 오탐 일시정지를 막는다) | `gateActive` 일 때만 `⏸ cub_server not registered with cub_master (recovering, or master not running)` 로 멈춘다 (마스터 없이 뜬 고아 서버도 동일) |
-| 서버가 DB 를 열고 있는가 | 액티브 로그(`_lgat`)의 fcntl 쓰기 락을 `F_GETLK` 로 본다 — 락을 잡지 않고 보유자 pid 만 돌려준다. 모든 릴리스가 로그 초기화 때(복구보다 먼저) 락을 잡으므로 "어느 서버가 이 DB 를 열었다" 는 알지만 기동·복구·실행 중 어느 단계인지는 가리지 않는다 | `server:` 줄과 JSON `log_lock_pid` |
-| 서버 상태 | `server:` 줄의 상태는 `running`(등록 확인) / `not registered with cub_master (recovering, or master not running)` / `running_unverified`(11.1 미만 또는 `/proc/net/unix` 읽기 불가) / `not_running` / `unknown`(`/proc` 읽기 불가 또는 비-root 환경의 `hidepid=1`/`2`·권한 제한으로 `cub_server` 미발견 시). 프로세스가 없을 때는 로그 헤더의 `is_shutdown` 으로 정상 종료와 복구 전을 덧붙인다 | `server:` 줄, JSON `server.state` |
-| 디스크 혼잡 | `-V` 로 선택한 첫 볼륨(미지정 시 볼륨 0)이 놓인 블록 장치의 `/proc/diskstats`(누구나 읽음; `realpath()` + 최상위 마운트 판별): 1초 간격 표본으로 busy%(요청이 걸려 있던 시간 비율)·처리량. 서버 자신의 I/O 는 `/proc/<cub_server pid>/io` 를 읽을 수 있는 계정(소유자·root)에서만 | busy ≥ 80% 면 헤더에 `disk sdb busy 97%`(스캔 중이면 `- scanning slowly` 포함)를 띄운다. 초기 스캔은 슬라이스를 512 섹터·50ms 로 줄이고(프리페치 0) 슬라이스 사이 200ms 를 쉬며, 자동 새로고침(`--tick`)도 해당 틱을 건너뛰어 양보한다 |
+| 서버가 DB 를 열고 있는가 | 액티브 로그(`_lgat`)의 fcntl 쓰기 락을 `F_GETLK` 로 본다 — 락을 잡지 않고 보유자 pid 만 돌려준다. 같은 이름의 `cub_server` 가 여럿일 때는 이 PID 와 일치하는 서버만 선택한다. `_lgat` 이 잠겨 있지 않지만(`file_lock=no` 등) 동명 `cub_server` 후보가 있으면 `/proc/<pid>/fd` 의 장치·inode 를 `_lgat` 과 대조해 일치하는 프로세스만 귀속하며, 권한 부족(`EACCES`/`EPERM`)으로 대조할 수 없으면 `not_running` 대신 `unknown` 으로 표시한다(오프라인 사본은 여전히 `not_running`). 모든 릴리스가 로그 초기화 때(복구보다 먼저) 락을 잡으므로 기동·복구·실행 중 어느 단계인지는 가리지 않는다 | `server:` 줄과 JSON `log_lock_pid` |
+| 서버 상태 | `server:` 줄의 상태는 `running`(등록 확인) / `not_registered`(마스터 미등록 — 복구 중이거나 마스터 미실행) / `running_unverified`(11.1 미만 또는 `/proc/net/unix` 읽기 불가) / `not_running` / `unknown`(`/proc` 읽기 불가 또는 비-root 환경의 `hidepid=1`/`2`·권한 제한으로 `cub_server` 미발견 또는 `/proc/<pid>/fd` 대조 불가 시). 프로세스가 없을 때는 로그 헤더의 `is_shutdown` 으로 정상 종료와 복구 전을 덧붙인다 | `server:` 줄, JSON `server.state`·`server.state_detail` |
+| 디스크 혼잡 | `-V` 로 선택한 첫 볼륨(미지정 시 볼륨 0)이 놓인 블록 장치의 `/proc/diskstats`(누구나 읽음; `realpath()` + 최상위 마운트 판별): 1초 간격 표본으로 busy%(요청이 걸려 있던 시간 비율)·처리량. 서버 자신의 I/O 는 `/proc/<cub_server pid>/io` 를 읽을 수 있는 계정(소유자·root)에서만. 읽기 오류 시 혼잡 상태를 초기화하며 일시 오류는 다음 주기에 자동 복구한다 | busy ≥ 80% 면 헤더에 `disk sdb busy 97%`(스캔 중이면 `- scanning slowly` 포함)를 띄운다. 초기 스캔은 슬라이스를 512 섹터·50ms 로 줄이고(프리페치 0) 슬라이스 사이 200ms 를 쉬며, 자동 새로고침(`--tick`)도 해당 틱을 건너뛰어 양보한다 |
 
 이 신호들은 정보일 뿐 인증된 것이 아니다. 같은 호스트의 어느 계정이든 `cub_server <db>` 같은 명령줄이나 그 소켓 이름을 흉내 낼 수 있고, 그러면 표시와 멈춤이 따라간다(`r` 로 넘어가면 된다). 메모리나 파일에는 영향이 없다.
 
@@ -151,7 +158,7 @@ JSON(`server`·`maintenance`·`disk`)에 적히고, 인터랙티브에서는 2�
 
 | 입력 | 동작 |
 |---|---|
-| 마우스 클릭 · 화살표 | 셀 인스펙션(하단 2줄) — 단일 클릭은 오버레이를 열지 않는다(**더블클릭 = space/enter와 동일한 한 단계 드릴다운**) — 페이지 범위·유형·객체명(**종류 배지 접두** ` H `schema.table / ` I `schema.table 인덱스명 / ` ∞ ` OOS / ` ǒ ` OVF (배지 배경=범례 종류색: 힙=파랑·인덱스=초록·오버플로=주황, `[g]`는 테두리와 OOS ` O `·OVF ` v ` ASCII 전환)), 오프라인 해석)·VFID·파일 페이지 통계. temp 파일은 생성 시각 표시. **슬롯 박스에서는 선택 슬롯의 레코드 OID(`vol|page|slot`)·유형·길이·오프셋(또는 OVF 청크 `chunk i/N`)**, 볼륨 헤더 페이지(p0)에서는 **헤더 필드 디코드**(iopg/purpose/nsect/stab/chkpt_lsa/생성시각 — spacedb·서버 없이 헤더 실물 확인) |
+| 마우스 클릭 · 화살표 | 셀 인스펙션(하단 2줄) — 단일 클릭은 오버레이를 열지 않는다(**더블클릭 = space/enter와 동일한 한 단계 드릴다운**) — 페이지 범위·유형·객체명(**종류 배지 접두** ` H `schema.table / ` I `schema.table 인덱스명 / ` ∞ ` OOS / ` ǒ ` OVF (배지 배경=범례 종류색: 힙=파랑·인덱스=초록·오버플로=주황, `[g]`는 테두리와 OOS ` O `·OVF ` v ` ASCII 전환)), 오프라인 해석)·VFID·파일 페이지 통계. temp 파일은 생성 시각 표시. **슬롯 박스에서는 선택 슬롯의 레코드 OID(`vol|page|slot`)·유형·길이·오프셋(또는 OVF 청크 `chunk i/N`)**을 표시하며, `PAGE_HEAP` 슬롯 0 은 `heap header (HEAP_HDR_STATS)`/`heap chain (HEAP_CHAIN)`, bestspace map 슬롯 1 은 `bestspace map (HEAP_BSMAP)` 로 라벨링하고 `[OOS]` 태그는 `storage_format >= 1` 볼륨의 사용자 레코드(슬롯 1 이상)에만 붙인다. 볼륨 헤더 페이지(p0)에서는 **헤더 필드 디코드**(iopg/purpose/nsect/stab/chkpt_lsa/생성시각 — spacedb·서버 없이 헤더 실물 확인) |
 | Enter | Space와 완전 동일 — 지도에서도, 오버레이 어느 뎁스에서도 한 단계 깊이(디스패치 전 space로 정규화) |
 | Backspace | 한 단계 위로 |
 | `<` `>` | 볼륨 이동 (임시 볼륨 포함, 순환; -V 지정 시 선택 볼륨만) |
@@ -161,7 +168,7 @@ JSON(`server`·`maintenance`·`disk`)에 적히고, 인터랙티브에서는 2�
 | Enter / Bksp (포커스 중) | Enter = Space와 동일(전진) / Bksp = 후퇴. **슬롯(최심부)에서는 화살표=선택뿐이고 space/bksp 어느 쪽이든 지도 복귀** |
 | `[` `]` | (드릴다운 오버레이가 열린 상태에서) 패널에 표시할 페이지를 커서 섹터의 할당 페이지 사이에서 순회 |
 | `f` | **파일 뷰** — 볼륨의 파일 목록 오버레이(이름·섹터 수). 위/아래로 고르면 **그 파일/객체 소유 셀은 종류별 배경색(힙 남색·인덱스 진초록·오버플로 어두운 주황)으로 마킹, 나머지는 회색**(volume→file→sector 역방향 탐색). 열 때 선택 중인 것의 파일이 자동 선택되고(지도=커서 셀, **드릴다운 중=앵커 페이지의 파일**) 지도 커서 이동을 따라간다. 목록 행은 표준 종류 배지(` H ` / ` I ` / ` ∞ ` / ` ǒ ` 색 칩)로 구분. space/enter=첫 섹터로 커서 점프, f/esc=닫기. 하단바에 파일 상세(VFID·유형·섹터/페이지 통계) |
-| `r` | 즉시 새로고침 (증분 — 섹터 테이블과 파일·트래커 페이지의 32B LSA 만 보고 바뀐 것만 다시 읽는다; 틱당 수백 KB. 초기 기동 시 `FILE_TRACKER` 읽기에 실패해 `trackerState == -1` 이었으면 함께 재시도하며, 일부 볼륨의 섹터 테이블 읽기 I/O 오류 시 실패한 볼륨의 직전 상태만 보존한 채 정상 볼륨은 커밋하고(같은 새로고침에서 무효화·재사용된 파일이 보존 볼륨에 가진 섹터는 소유자 미상(`?`)으로 표시) 하단 상태줄과 `[!]` 진단에 에러 세부(`errno`)를 알린다. 백그라운드 작업으로 볼륨 목록 배리어가 타임아웃되면 볼륨 재스캔을 예약해 새로고침 완료 직후 자동 실행하고, 재스캔 뒤 `-V` 선택 볼륨이 0개가 되면 종료한다) |
+| `r` | 즉시 새로고침 (증분 — 섹터 테이블과 파일·트래커 페이지의 32B LSA 만 보고 바뀐 것만 다시 읽는다; 틱당 수백 KB. 초기 기동 시 `FILE_TRACKER` 읽기에 실패해 `trackerState == -1` 이었으면 함께 재시도하며, 일부 볼륨의 섹터 테이블 읽기 I/O 오류 시 실패한 볼륨의 직전 상태만 보존한 채 정상 볼륨은 커밋하고(같은 새로고침에서 무효화·재사용된 파일이 보존 볼륨에 가진 섹터는 소유자 미상(`?`)으로 표시하고, 헤더 볼륨이 스킵된 기존 파일의 정상 볼륨 섹터 중 다른 활성·신규 파일이 소유하지 않은 섹터만 저우선순위 폴백으로 표시하며 `unverified - header vol skipped` / `unverified_owner_sectors` 로 구분한다) 하단 상태줄과 `[!]` 진단에 에러 세부(`errno`)를 알린다. 백그라운드 작업으로 볼륨 목록 배리어가 타임아웃되면 볼륨 재스캔을 예약해 새로고침 완료 직후 자동 실행하고, 재스캔 뒤 `-V` 선택 볼륨이 0개가 되면 종료한다) |
 | `a` | 자동 새로고침 토글(주기 `--tick=SEC`, 기본 2초) — 라이브 모니터(매 틱 `_vinf` + temp 재스캔 및 `--bufmap` 동기화·삭제 감지; 워커 A OOM 시 자동 중단·상태줄 오류) |
 | `!` | **라이브 무결성 진단 뷰** — 현재 `DiagnosticsEngine` 소견·참고(notes)·서버/디스크/hold 상태·영구 볼륨 inode 교체·FD pin 한계 초과 및 최근 I/O 오류 내역을 스크롤 페이저(`HelpPager`)로 즉시 확인(상단 헤더에 소견 개수 `⚠ N [!]` 실시간 배지 연동) |
 | `m` | 캐시 상주 배경색 토글 — **전 뎁스 적용**: 지도 + 오버레이 섹터·페이지 배경(≥80% 밝은 회색/≥30% 어두운 회색), 페이지 박스는 제목에 `res n/4` 표기 |
@@ -224,7 +231,7 @@ FINDINGS
 자동화에서는 JSON 의 `skipped_volumes` 가 비어 있는지로 보고가 완전한지 판단한다.
 
 **지원 범위 밖 버전 (10.0 이하·11.5 초과·중간 미등록 버전)**: 볼륨이나 `_lgat` 에서 버전을 판별할 수 있으면 거부하지 않고 지원 목록(`src/storage/VolumeLayout.cpp` 의 `kSupportedVersions[]`)에서 가장 가까운 스펙으로 열어 보여 준다:
-- 최소 지원 버전보다 낮으면(`9.x`·`10.0` 등): 가장 낮은 스펙(`10.1`) 적용 (16B 헤더 9.x 단독 파일도 오프셋 16 매직으로 자동 식별)
+- 최소 지원 버전보다 낮으면(`9.x`·`10.0` 등): 가장 낮은 스펙(`10.1`) 적용 (16B 헤더 9.x 단독 파일도 오프셋 16 매직으로 자동 식별; 헤더 레이아웃이 다르므로 `purpose`·`stab`·`sys_lastpage` 를 신뢰하지 않고 `purpose: "unknown"`·`stab_trusted: false` 로 표시)
 - 최대 지원 버전보다 높으면(`12.0` 등): 가장 높은 스펙(`11.5`) 적용
 - 사이 버전인데 목록에 없으면: 그보다 작거나 같은 스펙 중 가장 높은 스펙 적용
 - 어느 경우든 stderr·배치 머리(`warning:`)·`-i` 고정 상단 헤더·드릴다운 info 박스·JSON `notes[]` (`unsupported_volume_version`)에 `unsupported volume version <판별버전> - shown using <스펙> layout, values may be wrong` 문구를 항상 표시한다(`CORRUPT` 손상 표기와 구분, `findings[]` 비포함, 선택된 볼륨에 해당할 때 종료코드 `3`). 헤더의 섹터/테이블 값이 파일 크기를 벗어나면 해당 값을 쓰지 않고 지도·미리보기는 `?` 로, 배치·TUI 요약의 예약·유휴·미상 통계는 `unknown` / `unknown n/a`(JSON 은 `"stab_trusted": false` 와 함께 `sectors_reserved`/`unknown_sectors`/`idle_pages`/`idle_pct`/`fragmentation_pct` 를 `null`)으로 표시하며 계속 동작한다. 버전을 전혀 알 수 없는 경우만 `unknown`/`unrecognized` 로 둔다.
@@ -250,18 +257,28 @@ JSON 최상위에는 정수 필드 `"schema_version": 1` 이 포함된다.
 | `release` | string | 활성 로그 헤더에서 읽은 CUBRID 릴리스 문자열 (없으면 `""`) |
 | `shutdown_state` | string | `"clean"` / `"not_clean"` / `"unknown"` |
 | `discovery` | object | `{tracker: "read"\|"off"\|"unreadable", tracker_files, probed_sectors, reason}` |
-| `server` | object | `{state, pid, registered, up_sec, log_lock_pid}` |
+| `server` | object | `{state, state_detail, pid, registered, up_sec, log_lock_pid}` (`state` 는 아래 고정 열거값 5종, `state_detail` 은 부가 설명 문자열 또는 `null`) |
 | `maintenance` | object\|null | 실행 중인 유틸리티 `{utility, pid, elapsed_sec}` 또는 `null` |
 | `disk` | object\|null | `{device, busy_pct, mb_s, server_mb_s}` 또는 `null` |
 | `chain_notes` | array | vinf 없이 볼륨 파일 직접 열기 시 헤더 체인 안내(`basename fallback`·`chain broken`·`single volume`) 문자열 배열 (`chain broken`·`single volume` 은 `skipped_volumes` 에도 함께 기록) |
-| `bufmap` | object (선택) | `--bufmap` 시 `{snapshot_epoch, num_buffers, resident, dirty, log_append_lsa, log_flushed_lsa, log_eof_lsa, oldest_dirty_lsa}` |
-| `volumes` | array | 볼륨별 통계 (`volid`, `path`, `purpose`=`permanent`\|`temporary`, `iopagesize`, `storage_format`, `stab_trusted`, `sectors_total`, `sectors_reserved`, `pages_allocated`, `owner_switches`, `unknown_sectors`, `tde_pages_probed`, `idle_pages`, `idle_pct`, `fragmentation_pct`, `media_rotational`, `buffered_pages`, `unflushed_pages`, `flushing_pages`, `buffered_freed_pages`; `stab_trusted` 가 `false` 면 `sectors_reserved`·`unknown_sectors`·`idle_pages`·`idle_pct`·`fragmentation_pct` 는 `null`) |
+| `bufmap` | object (선택) | `--bufmap` 시 `{snapshot_epoch, num_buffers, resident, unflushed_pages, log_append_lsa, log_flushed_lsa, log_eof_lsa, oldest_dirty_lsa}` (`unflushed_pages` 는 `DIRTY \| FLUSHING` 합산) |
+| `volumes` | array | 볼륨별 통계 (`volid`, `path`, `purpose`=`permanent`\|`temporary`\|`unknown`, `iopagesize`, `storage_format`, `stab_trusted`, `sectors_total`, `sectors_reserved`, `pages_allocated`, `owner_switches`, `unknown_sectors`, `unverified_owner_sectors`, `tde_pages_probed`, `idle_pages`, `idle_pct`, `fragmentation_pct`, `media_rotational`, `buffered_pages`, `unflushed_pages`, `flushing_pages`, `buffered_freed_pages`; `stab_trusted` 가 `false` 면 `sectors_reserved`·`unknown_sectors`·`idle_pages`·`idle_pct`·`fragmentation_pct` 는 `null`, `unverified_owner_sectors` 는 헤더 볼륨이 스킵된 기존 파일에서 저우선순위 폴백으로만 소유가 추정된 섹터 수(정상 실행 시 `0`), `<= 10.0` 등 헤더 호환 불가 시 `purpose`=`"unknown"`) |
 | `files` | array | 파일별 통계 (`vfid`, `type`, `class`, `index`, `pages_total`, `pages_user`, `pages_free`, `pages_ftab`, `sectors`, `alloc_pages`, `tracked`: `true`\|`"deleted"`\|`false`\|`null`) |
 | `by_kind` | object | 파일 종류별 집계 (`data`, `index`, `catalog`, `system`, `temp`) |
 | `compaction_priority` | array | 영구 볼륨 대상 단편화·정비 우선순위 후보 목록 (임시 볼륨 제외) |
 | `skipped_volumes` | array | 열지 못한 볼륨 목록 (`listed_volid`, `path`, `damaged`, `cause`, `reason`; vinf 없는 체인 끊김·볼륨 0 누락 포함) |
 | `findings` | array | 진단 소견 객체 배열 (`finding` 키로 구분) |
 | `notes` | array | 정보성·범위 참고 항목 배열 (`note` 키로 구분, 예: `tde_encrypted_pages`, `sweep_skipped`, `unsupported_volume_version` — `unsupported_volume_version` 만 종료코드 `3`) |
+
+### `server.state` 열거값 (`schema_version = 1`)
+
+| `server.state` | 나오는 조건 | `server.state_detail` |
+|---|---|---|
+| `"running"` | `cub_server` PID 를 확인했고 `/proc/net/unix` 에서 `cub_master` 등록 소켓(`cubrid_tcp_setup_server<pid>`)이 보임 (11.1+) | `null` |
+| `"running_unverified"` | `cub_server` PID 를 확인했으나 릴리스가 11.1 미만이거나 `/proc/net/unix` 를 읽을 수 없어 등록 여부를 검증할 수 없음 | `"registration with cub_master is unverified (<11.1 or /proc/net/unix unreadable)"` |
+| `"not_registered"` | `cub_server` PID 를 확인했으나(11.1+) `/proc/net/unix` 에 등록 소켓이 없음 (기동·복구 중이거나 마스터 미실행) | `"not registered with cub_master (recovering, or master not running)"` |
+| `"not_running"` | 해당 DB 의 `cub_server` 프로세스가 없음 (`_lgat` 미잠금·`/proc/<pid>/fd` 미일치 포함) | 정상 종료 시 `null`, 비정상 종료(`is_shutdown == 0`) 시 `"not shut down cleanly: restart recovery has not run (or runs elsewhere)"` |
+| `"unknown"` | `/proc` 을 읽을 수 없거나, 비-root 환경에서 `hidepid=1`/`2`·권한 제한으로 후보를 확인할 수 없거나, 미잠금 `_lgat` 에 대해 `/proc/<pid>/fd` 권한이 거부됨 | `"/proc not readable"` 또는 `"/proc hidepid or permission restricted"` |
 
 - **stdout 은 JSON 문서만 담는다.** 볼륨 열기 실패·레이아웃 판별 경고·`-B` 로드 실패·`--deep` 스킵 안내 같은 진단 메시지는 stderr 로만 나간다
   (`-o` 파일도 같다). 라이브 서버에서 spill 볼륨이 스캔 도중 사라져도 문서는 깨지지 않는다.
@@ -300,10 +317,16 @@ cub_volmap /path/to/olddb_vinf                          # 서버 없는 장비�
 - **기본 오프라인 빌드**: `sh tools/build_standalone.sh` — `third_party/cubrid_headers/` 에 포함된 헤더로 네트워크·CUBRID 소스 없이 빌드한다.
 - **외부 소스 빌드**: `SRC=/path/to/cubrid-src sh tools/build_standalone.sh` (`BUILD` 미지정 시 `$SRC/build_release` 사용, `config.h` 가 없으면 stderr 안내 후 내장 `gen/`·`stub/` 폴백). 내장 기준 커밋과 호환되는 CUBRID 11.5 (`develop`) 소스 전용이며 `11.4` 이하 소스에서는 컴파일되지 않는다.
 - **버전·출처 확인 (`--version`)**: 기본 빌드는 `cub_volmap 0.7 (headers: <해시12자>, CUBRID <버전>, vendored; supported volumes: <최소>-<최대>)`, 외부 소스는 `external SRC` 로 표시한다. 지원 범위는 `src/storage/VolumeLayout.cpp` 의 단일 목록(`kSupportedVersions[]`)에서 산출하며, 내장 기준 헤더는 `CUBRID/cubrid` `develop` 의 특정 커밋(`third_party/cubrid_headers/HEADER_SOURCE.txt`)에 고정돼 있다.
+- **회귀 검사 스크립트 (`tools/`)**:
+  - `tools/check-output-guard.sh` — `-o` 의 DB 파일·링크·블록 장치 덮어쓰기 거부 검증
+  - `tools/check-heap-slots.sh` — `PAGE_HEAP` 슬롯 0·bestspace map dead 제외, 라벨, `[OOS]` 조건 검증
+  - `tools/check-version-detect.sh` — `_lgat` 릴리스 검증, 미검증 폴백 차단, v10.0 `BelowMin` 처리 검증
+  - `tools/check-proc-monitor.sh` — 유틸리티별 값 옵션 파싱 및 `_lgat` `F_GETLK` 서버 PID 매칭 검증
+  - `tools/check-diskio.sh` — `/proc/diskstats` 오류 시 지표 초기화 및 일시 오류 복구 검증
 
 ### 바이너리 받기 (GitHub Releases)
 
-릴리스마다 바이너리는 하나다. musl 로 정적 링크한 파일이라 설치할 라이브러리가 없고, 커널 버전 하한(`NT_GNU_ABI_TAG`)도 없어 **RHEL/CentOS 6 (커널 2.6.32)** 부터 최신 배포판까지 같은 파일이 그대로 돈다. 어느 OS 에서 받든 상관없고, 받은 파일을 필요한 장비로 복사하면 된다.
+릴리스마다 바이너리는 하나다. musl 로 정적 링크한 파일이라 설치할 라이브러리가 없고, 커널 버전 하한(`NT_GNU_ABI_TAG`)도 없다(실제 RHEL/CentOS 6 · 커널 2.6.32 실행은 **미검증**). 어느 OS 에서 받든 상관없고, 받은 파일을 필요한 장비로 복사하면 된다.
 
 ```sh
 # 최신 릴리스: 가장 새 cub_volmap-v* 태그를 찾아 바이너리만 받는다
@@ -347,7 +370,7 @@ sh tools/release.sh 0.7 --publish    # gh 인증 상태에서 초안(draft) 릴�
 | 버전 | 구분 | 비고 |
 |---|---|---|
 | `10.1 ~ 11.5 (develop)` | **지원** | `10.1` 무워터마크, `10.2–11.3` 은 `vol_creation` 이전 `-8B` 보정, `11.4` 이후 `vol_creation` 적용, `11.5` 는 `FILE_OOS`/`PAGE_OOS` 포함 |
-| **범위 밖** (`<= 10.0`, `> 11.5`, 사이 미등록) | **근접 스펙 열람 (종료코드 3)** | 거부하지 않고 가장 가까운 스펙으로 표시(`warning:`·`-i` 고정 바·드릴다운·JSON `notes[]` 에 경고 명시, `findings[]` 제외). 헤더 범위 초과 필드는 미사용·`?` 표시 |
+| **범위 밖** (`<= 10.0`, `> 11.5`, 사이 미등록) | **근접 스펙 열람 (종료코드 3)** | 거부하지 않고 가장 가까운 스펙으로 표시(`warning:`·`-i` 고정 바·드릴다운·JSON `notes[]` 에 경고 명시, `findings[]` 제외). `<= 10.0` 등 헤더 호환 불가 시 `purpose: "unknown"`·`stab_trusted: false`(예약·유휴 통계 `unknown`/`null`)로 표시하고, 헤더 범위 초과 필드는 미사용·`?` 표시 |
 
 ### 엔진 헤더 갱신 및 새 버전 추가 방법
 
@@ -375,6 +398,6 @@ git add third_party/cubrid_headers && git commit
 | TDE 암호화 볼륨 | TDE 암호 페이지는 감지만 하고(`E`, `tde_encrypted_pages` note) 키 없이 복호화하거나 내용을 해석하지 않는다. |
 | temp 파일 소유자 | 임시 볼륨 파일의 소유 트랜잭션·세션은 디스크 헤더에 남지 않으므로 표시하지 않고 생성 시각을 대신 보여 준다. |
 | OS·파일 권한 | `-m`·`--deep` 은 `mincore(2)` 를 사용하며 파일 소유자·쓰기 권한자·`root` 가 아니면 커널이 실상주 값을 주지 않아 `-m` 은 `resident unknown`, `--deep` 은 거부한다(종료코드 1). 비-`root` 환경에서 `/proc` 이 `hidepid=1`/`2` 등으로 제한되면 미관측 서버 상태를 `unknown` 으로 표시한다. |
-| `--bufmap` (`-B`) 의존성 | `-B` 는 `cub_top --bcb-dump` 가 만든 스냅샷 파일(`CBCBMAP1` 포맷)을 필요로 하며 스냅샷 시각만큼 시차가 있다. `cub_top` 이 없어도 `-B` 를 제외한 모든 기능은 독립 동작한다. |
-| 추적·집계 상한 | 최대 추적 파일 수는 `65,536` 개이며 초과 시 `file_limit_exceeded` 소견을 낸다. `dead version` 통계는 `HOME`/`NEWHOME` 레코드만 집계한다. |
+| `--bufmap` (`-B`) 의존성 | `-B` 는 `cub_top --bcb-dump` 가 만든 스냅샷 파일(`CBCBMAP1` 포맷)을 필요로 하며 스냅샷 시각만큼 시차가 있다. `cub_top` 은 PR #7(미병합)에 제안된 도구이며, 없어도 `-B` 를 제외한 모든 기능은 독립 동작한다. |
+| 추적·집계 상한 | 최대 추적 파일 수는 `65,536` 개이며 초과 시 `file_limit_exceeded` 소견을 낸다. `dead version` 통계는 `HOME`/`NEWHOME` 레코드만 집계한다(`PAGE_HEAP` 슬롯 0 및 bestspace map 페이지는 제외). |
 | 플랫폼·소스 빌드 | Linux x86-64 리틀엔디안 전용이다. `build_standalone.sh` 의 `SRC=` 외부 소스 빌드는 11.5 (`develop`) 기준 커밋과 호환되는 소스만 지원한다(11.4 이하 소스 미지원). |

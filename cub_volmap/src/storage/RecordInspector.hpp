@@ -93,12 +93,23 @@ namespace cub_volmap
     }
   };
 
+  enum class HeapSlotKind
+  {
+    UserRecord = 0,
+    HeapChain,
+    HeapHdrStats,
+    BestspaceMap
+  };
+
   /* Offline reader for CUBRID class names, index names, overflow owners, slotted pages,
    * volume headers, and logical heap page chains (zero server contact). */
   class RecordInspector
   {
     public:
       RecordInspector (VolumeRepository &vols, FileRegistry &files);
+
+      static bool isHeapBestspaceMapPage (const Volume &vol, const char *iopage) noexcept;
+      static HeapSlotKind classifyHeapSlot (const Volume &vol, const char *iopage, int slotid) noexcept;
 
       const std::string &resolveClassName (FileEntry &f);
       const std::string &resolveIndexName (FileEntry &f);

@@ -53,8 +53,19 @@ namespace cub_volmap
 
     io_.finishBatchWindow (proc_.snapshot ().serverPid);
     const auto &ps = proc_.snapshot ();
-    std::fprintf (fp, "  \"server\": {\"state\": \"%s\", \"pid\": %ld, \"registered\": %s, \"up_sec\": %ld, \"log_lock_pid\": %ld},\n",
-		  FormatUtil::jsonEscape (proc_.serverStateName ()).c_str (), static_cast<long> (ps.serverPid),
+    const std::string detail = proc_.serverStateDetail (lg.shutdownState);
+    std::fprintf (fp, "  \"server\": {\"state\": \"%s\", \"state_detail\": ",
+		  FormatUtil::jsonEscape (proc_.serverStateName ()).c_str ());
+    if (detail.empty ())
+      {
+	std::fprintf (fp, "null");
+      }
+    else
+      {
+	std::fprintf (fp, "\"%s\"", FormatUtil::jsonEscape (detail).c_str ());
+      }
+    std::fprintf (fp, ", \"pid\": %ld, \"registered\": %s, \"up_sec\": %ld, \"log_lock_pid\": %ld},\n",
+		  static_cast<long> (ps.serverPid),
 		  (ps.serverPid <= 0 || ps.serverRegistered == -1) ? "null" : (ps.serverRegistered == 1 ? "true" : "false"),
 		  ps.serverPid > 0 ? ps.serverElapsed : -1L, static_cast<long> (ps.logLockPid));
 
@@ -114,7 +125,7 @@ namespace cub_volmap
 	    continue;
 	  }
 	const auto &r = vol.read ();
-	long res = 0, unknown = 0, switches = 0;
+	long res = 0, unknown = 0, unverifiedOwners = 0, switches = 0;
 	int64_t alloc = 0;
 	for (DKNSECTS s = 0; s < vol.nSectTotal (); s++)
 	  {
@@ -124,6 +135,10 @@ namespace cub_volmap
 	    if (r.stab[sid] && r.owner[sid] < 0 && !vol.isSystemSector (s))
 	      {
 		unknown++;
+	      }
+	    if (sid < r.ownerUnverified.size () && r.ownerUnverified[sid] != 0)
+	      {
+		unverifiedOwners++;
 	      }
 	    if (s > 0 && r.owner[sid] >= 0 && r.owner[sid - 1] >= 0 && r.owner[sid] != r.owner[sid - 1])
 	      {
@@ -143,24 +158,27 @@ namespace cub_volmap
 		      " \"storage_format\": %d, \"stab_trusted\": %s,"
 		      " \"sectors_total\": %d, ",
 		      static_cast<int> (vol.volId ()), FormatUtil::jsonEscape (vol.path ()).c_str (),
-		      vol.isTempPurpose () ? "temporary" : "permanent", static_cast<int> (vol.ioPageSize ()),
+		      vol.isPurposeUnknown () ? "unknown" : (vol.isTempPurpose () ? "temporary" : "permanent"),
+		      static_cast<int> (vol.ioPageSize ()),
 		      static_cast<int> (vol.storageFormat ()), stabTrusted ? "true" : "false", vol.nSectTotal ());
 	if (stabTrusted)
 	  {
 	    std::fprintf (fp,
 			  "\"sectors_reserved\": %ld, \"pages_allocated\": %lld,"
-			  " \"owner_switches\": %ld, \"unknown_sectors\": %ld, \"tde_pages_probed\": %ld,"
+			  " \"owner_switches\": %ld, \"unknown_sectors\": %ld,"
+			  " \"unverified_owner_sectors\": %ld, \"tde_pages_probed\": %ld,"
 			  " \"idle_pages\": %lld, \"idle_pct\": %.3f, \"fragmentation_pct\": %.3f,",
-			  res, static_cast<long long> (alloc), switches, unknown, vol.tdePages (),
+			  res, static_cast<long long> (alloc), switches, unknown, unverifiedOwners, vol.tdePages (),
 			  static_cast<long long> (idleClamped), idlePct, fragPct);
 	  }
 	else
 	  {
 	    std::fprintf (fp,
 			  "\"sectors_reserved\": null, \"pages_allocated\": %lld,"
-			  " \"owner_switches\": %ld, \"unknown_sectors\": null, \"tde_pages_probed\": %ld,"
+			  " \"owner_switches\": %ld, \"unknown_sectors\": null,"
+			  " \"unverified_owner_sectors\": %ld, \"tde_pages_probed\": %ld,"
 			  " \"idle_pages\": null, \"idle_pct\": null, \"fragmentation_pct\": null,",
-			  static_cast<long long> (alloc), switches, vol.tdePages ());
+			  static_cast<long long> (alloc), switches, unverifiedOwners, vol.tdePages ());
 	  }
 	std::fprintf (fp,
 		      " \"media_rotational\": %d,"
@@ -176,7 +194,7 @@ namespace cub_volmap
     if (bufmap_.isLoaded ())
       {
 	std::fprintf (fp,
-		      "  \"bufmap\": {\"snapshot_epoch\": %lld, \"num_buffers\": %ld, \"resident\": %ld, \"dirty\": %ld,"
+		      "  \"bufmap\": {\"snapshot_epoch\": %lld, \"num_buffers\": %ld, \"resident\": %ld, \"unflushed_pages\": %ld,"
 		      " \"log_append_lsa\": \"%s\", \"log_flushed_lsa\": \"%s\", \"log_eof_lsa\": \"%s\", \"oldest_dirty_lsa\": \"%s\"},\n",
 		      static_cast<long long> (bufmap_.timestamp ()), bufmap_.numBuffers (), bufmap_.numRecords (),
 		      bufmap_.numDirty (), LsaUtil::toString (bufmap_.logAppendLsa ()).c_str (),

@@ -16,9 +16,9 @@
 #
 # build_musl.sh - build the release binary: a fully static cub_volmap linked against
 #                 musl with x86_64-linux-musl-g++. No glibc, no NT_GNU_ABI_TAG kernel
-#                 floor, baseline x86-64 ISA, 2MB ELF stack - one binary that runs on
-#                 every x86-64 Linux from RHEL/CentOS 6 (kernel 2.6.32) on, with no
-#                 library to install. tools/release.sh builds with this script.
+#                 floor, baseline x86-64 ISA, 2MB ELF stack - targets older x86-64 Linux
+#                 without libraries to install (actual RHEL/CentOS 6 / kernel 2.6.32
+#                 runtime unverified). tools/release.sh builds with this script.
 #
 # Usage:
 #   sh tools/build_musl.sh                          # vendored headers, offline
@@ -102,7 +102,7 @@ OUT="$OUT" \
 sh "$ROOT/tools/build_standalone.sh"
 
 echo
-echo "== portability check (RHEL/CentOS 6+, no library needed) =="
+echo "== portability check (no library needed; RHEL/CentOS 6 runtime unverified) =="
 ls -lh "$OUT"
 if command -v readelf >/dev/null 2>&1; then
   if readelf -l "$OUT" 2>/dev/null | grep -q "INTERP"; then
@@ -115,6 +115,6 @@ if command -v readelf >/dev/null 2>&1; then
     readelf -n "$OUT" | grep -A3 "NT_GNU_ABI_TAG" >&2
     exit 1
   fi
-  echo "  ABI tag: none (no kernel version floor; runs on 2.6.32+)"
+  echo "  ABI tag: none (no kernel version floor; actual RHEL/CentOS 6 / 2.6.32 runtime unverified)"
   echo "  GNU_STACK: $(readelf -l "$OUT" 2>/dev/null | grep -A1 "GNU_STACK" | tr '\n' ' ' | sed 's/  */ /g')"
 fi

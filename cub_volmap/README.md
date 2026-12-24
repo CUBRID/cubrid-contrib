@@ -7,7 +7,7 @@ Read-only, zero-lock visualizer and inspector for CUBRID volume files (`10.1–1
 
 ## Install
 
-One prebuilt binary per release, from **GitHub Releases**. It is a static musl build: nothing to install, no glibc version to match, and it runs on every x86-64 Linux from **RHEL/CentOS 6 (kernel 2.6.32)** on, so the same file serves old and new hosts. Download it on any machine and copy it where it is needed.
+One prebuilt binary per release, from **GitHub Releases**. It is a static musl build: nothing to install, no glibc version to match, and no `NT_GNU_ABI_TAG` kernel-version floor (targets x86-64 Linux from older kernels such as RHEL/CentOS 6 / kernel 2.6.32; runtime on actual RHEL/CentOS 6 is **unverified**). Download it on any machine and copy it where it is needed.
 
 ```sh
 # latest release: look up the newest cub_volmap-v* tag, then fetch the binary alone
@@ -46,6 +46,13 @@ SRC=/path/to/cubrid-src sh tools/build_standalone.sh
 sh tools/smoke-test.sh /path/to/<db>/<db>
 ```
 
+Additional regression check scripts in `tools/`:
+- `tools/check-output-guard.sh` — verifies `-o` refuses overwriting DB files, symlinks/hardlinks, and block devices
+- `tools/check-heap-slots.sh` — verifies `PAGE_HEAP` slot 0 / bestspace map dead stats, slot labels, and `[OOS]` gating
+- `tools/check-version-detect.sh` — verifies `_lgat` release validation, fallback guards, and v10.0 `BelowMin` handling
+- `tools/check-proc-monitor.sh` — verifies per-utility value-option parsing and `_lgat` `F_GETLK` server PID matching
+- `tools/check-diskio.sh` — verifies `/proc/diskstats` error metric clearing and transient failure recovery
+
 Vendored headers in `third_party/cubrid_headers/` comprise 16 unmodified CUBRID `develop` headers (pinned commit in `HEADER_SOURCE.txt`, not a release tag), 2 generated headers (`gen/`), and 2 minimal stubs (`stub/`).
 
 ## Usage & Options
@@ -65,7 +72,7 @@ cub_volmap --plain /path/to/<db>/<db>        # open directly from a volume file
 | `-i, --interactive` | Full-screen browser (`space`/`enter` drill-down, `f` files, `!` diagnostics, `p` chain, `m` residency, `b` bufmap, `a` auto-refresh, `r` refresh, `l` KO/EN, `h` help, `q` quit) |
 | `-w, -r, --wide, -f` | Grid columns (`max 240`, `-w` overrides `--wide`), rows (`1..64`), `136` cols, full 1-page-per-cell dump |
 | `-V, --volume=N[,N...]` | Restrict view, findings, `--warn-idle`, and unsupported-version warnings/exit 3 to selected volume IDs |
-| `-m, -B FILE, --deep` | OS `mincore` residency, optional buffer-pool overlay (`cub_top --bcb-dump`, standalone without `cub_top`), full-space density/forwarding scan |
+| `-m, -B FILE, --deep` | OS `mincore` residency, optional buffer-pool overlay (`cub_top --bcb-dump`, pending in PR #7; standalone without `cub_top`), full-space density/forwarding scan |
 | `--check, --warn-idle=PCT` | Integrity findings report (`exit 2`), permanent-volume idle threshold alert |
 | `--format=json, --plain, -o` | JSON v1 output, ASCII no-ANSI output, write output to file |
 | `--version, -h, --help` | Print version/header origin or CLI usage |
@@ -77,7 +84,7 @@ Exit codes: `0` clean, `1` usage/open error (including ambiguous DB name), `2` f
 | Version | Status | Notes |
 |---|---|---|
 | `10.1 ~ 11.5 (develop)` | **Supported** | `10.1` uses pre-watermark layout; `10.2–11.3` adjust `-8B` before `vol_creation`; `11.4` and `11.5 (develop)` add `vol_creation` / `FILE_OOS` + `PAGE_OOS` |
-| **Out of range** (`<= 10.0`, `> 11.5`, or unlisted intermediate) | **Best-effort view (`exit 3`)** | Not blocked: selects the closest registered spec (`< min` → lowest spec, `> max` → highest spec, between → highest spec `<=` detected), displays `unsupported volume version <ver> - shown using <spec> layout, values may be wrong` (distinct from `CORRUPT`, sticky in `-i` top bar & drilldown, JSON `notes[]` only, no integrity `findings[]`), and guards bounds against file size (`?` on cells/preview, `unknown` reservation/idle metrics in batch/TUI, `"stab_trusted": false` + `null` in JSON when `stab` is untrusted). Truly unknown versions (no version & unparseable magic) remain `unknown`. |
+| **Out of range** (`<= 10.0`, `> 11.5`, or unlisted intermediate) | **Best-effort view (`exit 3`)** | Not blocked: selects the closest registered spec (`< min` → lowest spec, `> max` → highest spec, between → highest spec `<=` detected), displays `unsupported volume version <ver> - shown using <spec> layout, values may be wrong` (distinct from `CORRUPT`, sticky in `-i` top bar & drilldown, JSON `notes[]` only, no integrity `findings[]`), and guards bounds against file size (`?` on cells/preview, `unknown` reservation/idle metrics in batch/TUI, `"stab_trusted": false` + `null` in JSON when `stab` is untrusted; `<= 10.0` headers always treat `purpose` and `stab` as untrusted / `unknown`). Truly unknown versions (no version & unparseable magic) remain `unknown`. |
 
 ## Updating Engine Headers & Struct Copies
 
@@ -96,7 +103,7 @@ Supports `REF=<tag|sha>` and `SRC=/path/to/cubrid` (refuses `--update` if target
 
 ## Releases
 
-Each release ships one Linux x86-64 binary, linked statically against musl by `tools/build_musl.sh`: no glibc or libstdc++ requirement and no kernel-version floor (no `NT_GNU_ABI_TAG`), so it runs on RHEL/CentOS 6 and everything newer. See [Install](#install) for downloading it.
+Each release ships one Linux x86-64 binary, linked statically against musl by `tools/build_musl.sh`: no glibc or libstdc++ requirement and no kernel-version floor (no `NT_GNU_ABI_TAG`; actual RHEL/CentOS 6 / kernel 2.6.32 execution is **unverified**). See [Install](#install) for downloading it.
 
 | Item | Convention |
 |---|---|

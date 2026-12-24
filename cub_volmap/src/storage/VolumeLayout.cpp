@@ -43,9 +43,76 @@ namespace cub_volmap
     };
     constexpr size_t kNumSupportedVersions = sizeof (kSupportedVersions) / sizeof (kSupportedVersions[0]);
 
-    int verKey (int maj, int min) noexcept
+    int64_t verKey (int64_t maj, int64_t min) noexcept
     {
       return maj * 100 + min;
+    }
+
+    bool parseReleaseMajorMinor (const std::string &rel, int64_t &majOut, int64_t &minOut) noexcept
+    {
+      const size_t n = rel.size ();
+      if (n < 3)
+	{
+	  return false;
+	}
+      size_t p = 0;
+      auto isDig = [] (char c) noexcept { return c >= '0' && c <= '9'; };
+      if (!isDig (rel[p]))
+	{
+	  return false;
+	}
+      int64_t maj = 0;
+      while (p < n && isDig (rel[p]))
+	{
+	  maj = maj * 10 + (rel[p] - '0');
+	  if (maj > 99)
+	    {
+	      return false;
+	    }
+	  p++;
+	}
+      if (p >= n || rel[p] != '.')
+	{
+	  return false;
+	}
+      p++;
+      if (p >= n || !isDig (rel[p]))
+	{
+	  return false;
+	}
+      int64_t min = 0;
+      while (p < n && isDig (rel[p]))
+	{
+	  min = min * 10 + (rel[p] - '0');
+	  if (min > 99)
+	    {
+	      return false;
+	    }
+	  p++;
+	}
+      if (maj < 8 || maj > 99 || min < 0 || min > 99)
+	{
+	  return false;
+	}
+      while (p < n)
+	{
+	  if (rel[p] != '.')
+	    {
+	      return false;
+	    }
+	  p++;
+	  if (p >= n || !isDig (rel[p]))
+	    {
+	      return false;
+	    }
+	  while (p < n && isDig (rel[p]))
+	    {
+	      p++;
+	    }
+	}
+      majOut = maj;
+      minOut = min;
+      return true;
     }
 
     bool readExactPage0 (int fd, std::vector<char> &bufOut)
@@ -103,13 +170,13 @@ namespace cub_volmap
   VersionMatch VolumeLayoutDetector::resolveVersion (const std::string &rel)
   {
     VersionMatch out;
-    int maj = 0, min = 0;
-    if (rel.empty () || std::sscanf (rel.c_str (), "%d.%d", &maj, &min) != 2 || maj < 0 || min < 0 || min > 99)
+    int64_t maj = 0, min = 0;
+    if (!parseReleaseMajorMinor (rel, maj, min))
       {
 	return out;
       }
     out.detectedVersion = rel;
-    const int k = verKey (maj, min);
+    const int64_t k = verKey (maj, min);
     const VersionSpec &lo = minSupported ();
     const VersionSpec &hi = maxSupported ();
     if (k < verKey (lo.major, lo.minor))
@@ -131,7 +198,7 @@ namespace cub_volmap
     const VersionSpec *floorSpec = &lo;
     for (size_t i = 0; i < kNumSupportedVersions; i++)
       {
-	const int ek = verKey (kSupportedVersions[i].major, kSupportedVersions[i].minor);
+	const int64_t ek = verKey (kSupportedVersions[i].major, kSupportedVersions[i].minor);
 	if (ek == k)
 	  {
 	    out.relation = VersionRelation::Exact;
@@ -198,6 +265,13 @@ namespace cub_volmap
   int VolumeLayoutDetector::probeVolCreation (const char *page0) noexcept
   {
     const char *base = page0 + userAreaOffset ();
+    const auto *vhdr = reinterpret_cast<const DISK_VOLUME_HEADER *> (base);
+    const INT32 rawType = readRawVolType (base);
+    if (vhdr->sect_npgs != kSectNPages || rawType < static_cast<INT32> (DB_PERMANENT_VOLTYPE)
+	|| rawType > static_cast<INT32> (DB_TEMPORARY_VOLTYPE))
+      {
+	return -1;
+      }
     int found = -1;
     for (int shift = 0; shift >= -8; shift -= 8)
       {
@@ -284,7 +358,10 @@ namespace cub_volmap
       }
     const int pgSz = static_cast<int> (vhdr->iopagesize);
     const bool badPg = (pgSz < 4096 || pgSz > 65536 || (pgSz & (pgSz - 1)) != 0);
-    if (badPg || vhdr->sect_npgs != kSectNPages || vhdr->volid < 0 || vhdr->volid > kMaxVolId)
+    const INT32 rawType = readRawVolType (base);
+    const bool badType = (rawType < static_cast<INT32> (DB_PERMANENT_VOLTYPE)
+			  || rawType > static_cast<INT32> (DB_TEMPORARY_VOLTYPE));
+    if (badPg || badType || vhdr->sect_npgs != kSectNPages || vhdr->volid < 0 || vhdr->volid > kMaxVolId)
       {
 	return false;
       }

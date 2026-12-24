@@ -35,8 +35,9 @@ namespace cub_volmap
   {
     std::vector<unsigned char> stab; // 1 byte per sector: reserved bit
     std::vector<int> owner;          // sector -> discovered file index, -1 unknown
-    std::vector<int> alloc;          // sector -> allocated page count (L2)
-    std::vector<uint64_t> pagebm;    // sector -> page allocation bitmap (LSB = first page)
+    std::vector<int> alloc;                 // sector -> allocated page count (L2)
+    std::vector<uint64_t> pagebm;           // sector -> page allocation bitmap (LSB = first page)
+    std::vector<unsigned char> ownerUnverified; // 1 when owner came from skipped-header fallback
 
     void allocate (size_t nsect);
     void grow (size_t nsect);
@@ -175,7 +176,8 @@ namespace cub_volmap
       long tdePages () const noexcept { return tdePages_.load (std::memory_order_relaxed); }
 
       bool isPageAllocated (long pageid) const noexcept;
-      bool isTempPurpose () const noexcept { return purpose_ == DB_TEMPORARY_DATA_PURPOSE; }
+      bool isTempPurpose () const noexcept { return !purposeUnknown_ && purpose_ == DB_TEMPORARY_DATA_PURPOSE; }
+      bool isPurposeUnknown () const noexcept { return purposeUnknown_; }
       bool isListedInVinf () const noexcept { return listedInVinf_; }
       void setListedInVinf (bool v) noexcept { listedInVinf_ = v; }
       bool isRuntimeTempFile () const noexcept;
@@ -231,6 +233,7 @@ namespace cub_volmap
       bool fdPinOverflowRecorded_ = false;
       bool unsupportedVersion_ = false;
       bool stabOutOfRange_ = false;
+      bool purposeUnknown_ = false;
       std::string detectedVersion_;
       std::string appliedSpec_;
 

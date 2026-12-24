@@ -166,13 +166,28 @@ namespace cub_volmap
     return "media type unknown";
   }
 
+  void DiskIoMonitor::clearMetrics () noexcept
+  {
+    hasDelta_ = false;
+    lastTime_ = {0, 0};
+    utilPct_ = 0.0;
+    queue_ = 0.0;
+    mbS_ = 0.0;
+    srvOk_ = 0;
+    srvHasDelta_ = false;
+    srvMbS_ = 0.0;
+    busy_.store (false, std::memory_order_relaxed);
+  }
+
   bool DiskIoMonitor::readDiskstatsRow (int majorN, int minorN, std::string &nameOut, unsigned long long &rdSect,
 					unsigned long long &wrSect, unsigned long long &ioTicks,
-					unsigned long long &inQueue)
+					unsigned long long &inQueue, int &errOut)
   {
+    errOut = 0;
     FILE *f = std::fopen ("/proc/diskstats", "r");
     if (f == nullptr)
       {
+	errOut = errno ? errno : EIO;
 	return false;
       }
     char line[512];
@@ -199,18 +214,19 @@ namespace cub_volmap
 	  }
       }
     std::fclose (f);
+    if (!found)
+      {
+	errOut = ENOENT;
+      }
     return found;
   }
 
   void DiskIoMonitor::begin (const std::string &vol0Path, pid_t serverPid)
   {
     state_ = 0;
-    srvOk_ = -1;
-    hasDelta_ = false;
     srvPid_ = 0;
-    lastTime_ = {0, 0};
-    utilPct_ = queue_ = mbS_ = srvMbS_ = 0.0;
-    busy_.store (false, std::memory_order_relaxed);
+    clearMetrics ();
+    srvOk_ = -1;
 
     if (vol0Path.empty () || !resolveBlockDevice (vol0Path.c_str (), majorN_, minorN_))
       {
@@ -228,9 +244,16 @@ namespace cub_volmap
 	return;
       }
     unsigned long long rd = 0, wr = 0, ticks = 0, q = 0;
-    if (!readDiskstatsRow (majorN_, minorN_, dev_, rd, wr, ticks, q))
+    int readErr = 0;
+    if (!readDiskstatsRow (majorN_, minorN_, dev_, rd, wr, ticks, q, readErr))
       {
-	state_ = -1;
+	clearMetrics ();
+	const bool transient = (readErr == EINTR || readErr == EMFILE || readErr == ENFILE
+				|| readErr == ENOMEM || readErr == EAGAIN);
+	if (!transient)
+	  {
+	    state_ = -1;
+	  }
 	return;
       }
     struct timespec now;
@@ -267,6 +290,7 @@ namespace cub_volmap
     if (serverPid <= 0)
       {
 	srvOk_ = 0;
+	srvHasDelta_ = false;
 	srvPid_ = 0;
 	srvMbS_ = 0.0;
 	return;
@@ -274,6 +298,7 @@ namespace cub_volmap
     if (serverPid != srvPid_)
       {
 	srvOk_ = 0;
+	srvHasDelta_ = false;
 	srvPid_ = serverPid;
 	srvMbS_ = 0.0;
       }
@@ -299,6 +324,7 @@ namespace cub_volmap
 	      const unsigned long long dsrd = (srd >= srvRd_) ? (srd - srvRd_) : 0ULL;
 	      const unsigned long long dswr = (swr >= srvWr_) ? (swr - srvWr_) : 0ULL;
 	      srvMbS_ = (static_cast<double> (dsrd) + static_cast<double> (dswr)) / (ms / 1000.0) / 1e6;
+	      srvHasDelta_ = true;
 	    }
 	  srvRd_ = srd;
 	  srvWr_ = swr;
@@ -307,6 +333,8 @@ namespace cub_volmap
       else
 	{
 	  srvOk_ = 0;
+	  srvHasDelta_ = false;
+	  srvMbS_ = 0.0;
 	}
     }
   }

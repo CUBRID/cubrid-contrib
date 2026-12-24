@@ -150,9 +150,9 @@ namespace cub_volmap
 	    width = 140;
 	  }
       }
-    if (width < 10)
+    if (width < 8)
       {
-	width = 80;
+	width = 8;
       }
     if (width > 240)
       {
@@ -269,6 +269,11 @@ namespace cub_volmap
 	switch (opt)
 	  {
 	  case 'o':
+	    if (optarg == nullptr || optarg[0] == '\0')
+	      {
+		std::fprintf (stderr, "volmap: -o/--output-file requires a non-empty path\n");
+		return ParseStatus::Error;
+	      }
 	    out.outputFile = optarg;
 	    break;
 	  case 'w':
@@ -294,6 +299,11 @@ namespace cub_volmap
 	      }
 	    break;
 	  case 'B':
+	    if (optarg == nullptr || optarg[0] == '\0')
+	      {
+		std::fprintf (stderr, "volmap: -B/--bufmap requires a non-empty path\n");
+		return ParseStatus::Error;
+	      }
 	    out.bufmapPath = optarg;
 	    out.bufmap = true;
 	    break;

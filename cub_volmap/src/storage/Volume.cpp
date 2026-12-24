@@ -36,20 +36,24 @@ namespace cub_volmap
     std::vector<int> nextOwner (nsect, -1);
     std::vector<int> nextAlloc (nsect, 0);
     std::vector<uint64_t> nextPagebm (nsect, 0);
+    std::vector<unsigned char> nextOwnerUnverified (nsect, 0);
     stab.swap (nextStab);
     owner.swap (nextOwner);
     alloc.swap (nextAlloc);
     pagebm.swap (nextPagebm);
+    ownerUnverified.swap (nextOwnerUnverified);
   }
 
   void SectorBuffers::grow (size_t nsect)
   {
-    if (stab.size () < nsect || owner.size () < nsect || alloc.size () < nsect || pagebm.size () < nsect)
+    if (stab.size () < nsect || owner.size () < nsect || alloc.size () < nsect || pagebm.size () < nsect
+	|| ownerUnverified.size () < nsect)
       {
 	stab.reserve (nsect);
 	owner.reserve (nsect);
 	alloc.reserve (nsect);
 	pagebm.reserve (nsect);
+	ownerUnverified.reserve (nsect);
 	if (stab.size () < nsect)
 	  {
 	    stab.resize (nsect, 0);
@@ -66,6 +70,10 @@ namespace cub_volmap
 	  {
 	    pagebm.resize (nsect, 0);
 	  }
+	if (ownerUnverified.size () < nsect)
+	  {
+	    ownerUnverified.resize (nsect, 0);
+	  }
       }
   }
 
@@ -74,6 +82,7 @@ namespace cub_volmap
     std::fill (owner.begin (), owner.end (), -1);
     std::fill (alloc.begin (), alloc.end (), 0);
     std::fill (pagebm.begin (), pagebm.end (), 0);
+    std::fill (ownerUnverified.begin (), ownerUnverified.end (), 0);
   }
 
   void SectorBuffers::swap (SectorBuffers &other) noexcept
@@ -82,6 +91,7 @@ namespace cub_volmap
     owner.swap (other.owner);
     alloc.swap (other.alloc);
     pagebm.swap (other.pagebm);
+    ownerUnverified.swap (other.ownerUnverified);
   }
 
   Volume::Volume (std::string path, FdCache &fdCache)
@@ -395,6 +405,7 @@ namespace cub_volmap
 
 	unsupportedVersion_ = false;
 	stabOutOfRange_ = false;
+	purposeUnknown_ = false;
 	detectedVersion_.clear ();
 	appliedSpec_.clear ();
 	volid_ = vhdr->volid;
@@ -491,8 +502,13 @@ namespace cub_volmap
       }
     const uint64_t filePages = static_cast<uint64_t> (fileSize) / static_cast<uint64_t> (iopagesize_);
 
+    const bool headerLayoutIncompatible = (vm.relation == VersionRelation::BelowMin || !magicAt32);
+    const INT32 rawTypeOor = magicAt32 ? readRawVolType (reinterpret_cast<const char *> (vhdr)) : -1;
+    const bool validVolTypeOor = (rawTypeOor >= static_cast<INT32> (DB_PERMANENT_VOLTYPE)
+				  && rawTypeOor <= static_cast<INT32> (DB_TEMPORARY_VOLTYPE));
+
     bool stabTrusted = false;
-    if (magicAt32 && vhdr->sect_npgs == kSectNPages && vhdr->nsect_total > 0
+    if (!headerLayoutIncompatible && validVolTypeOor && vhdr->sect_npgs == kSectNPages && vhdr->nsect_total > 0
 	&& static_cast<uint64_t> (vhdr->nsect_total) <= fileMaxSects)
       {
 	nsectTotal_ = vhdr->nsect_total;
@@ -517,7 +533,7 @@ namespace cub_volmap
 	stabFirst_ = 0;
       }
 
-    if (magicAt32 && stabTrusted && vhdr->volid >= 0 && vhdr->volid <= kMaxVolId)
+    if (!headerLayoutIncompatible && stabTrusted && vhdr->volid >= 0 && vhdr->volid <= kMaxVolId)
       {
 	volid_ = vhdr->volid;
       }
@@ -531,7 +547,7 @@ namespace cub_volmap
     writeNsectTotal_ = nsectTotal_;
     writeStabNPages_ = stabNPages_;
     writeStabFirst_ = stabFirst_;
-    if (magicAt32 && stabTrusted)
+    if (!headerLayoutIncompatible && stabTrusted)
       {
 	const int64_t totalPages = static_cast<int64_t> (nsectTotal_) * kSectNPages;
 	const int64_t stabEnd = static_cast<int64_t> (stabFirst_) + static_cast<int64_t> (stabNPages_) - 1;
@@ -545,11 +561,32 @@ namespace cub_volmap
       {
 	sysLastPage_ = 0;
       }
-    purpose_ = (magicAt32
-		&& readRawVolPurpose (reinterpret_cast<const char *> (vhdr))
-		     == static_cast<INT32> (DB_TEMPORARY_DATA_PURPOSE))
-		 ? DB_TEMPORARY_DATA_PURPOSE : DB_PERMANENT_DATA_PURPOSE;
-    storageFormat_ = (effLayout == VolumeLayout::V114Plus && magicAt32 && stabTrusted) ? vhdr->storage_format : 0;
+    if (headerLayoutIncompatible)
+      {
+	purpose_ = DB_PERMANENT_DATA_PURPOSE;
+	purposeUnknown_ = true;
+      }
+    else
+      {
+	const INT32 rawPurposeOor = readRawVolPurpose (reinterpret_cast<const char *> (vhdr));
+	if (rawPurposeOor == static_cast<INT32> (DB_TEMPORARY_DATA_PURPOSE))
+	  {
+	    purpose_ = DB_TEMPORARY_DATA_PURPOSE;
+	    purposeUnknown_ = false;
+	  }
+	else if (rawPurposeOor == static_cast<INT32> (DB_PERMANENT_DATA_PURPOSE))
+	  {
+	    purpose_ = DB_PERMANENT_DATA_PURPOSE;
+	    purposeUnknown_ = false;
+	  }
+	else
+	  {
+	    purpose_ = DB_PERMANENT_DATA_PURPOSE;
+	    purposeUnknown_ = true;
+	  }
+      }
+    storageFormat_ = (effLayout == VolumeLayout::V114Plus && !headerLayoutIncompatible && stabTrusted)
+		       ? vhdr->storage_format : 0;
 
     unsupportedVersion_ = true;
     stabOutOfRange_ = !stabTrusted;
@@ -558,7 +595,7 @@ namespace cub_volmap
     nextVolId_ = -1;
     volFullname_.clear ();
     nextVolFullname_.clear ();
-    if (magicAt32 && stabTrusted)
+    if (!headerLayoutIncompatible && stabTrusted)
       {
 	VolumeChainHeader ch;
 	if (VolumeLayoutDetector::parseChainHeader (iopage.data (), static_cast<size_t> (got), ch))
@@ -747,6 +784,7 @@ namespace cub_volmap
 	shadow_.owner = read_.owner;
 	shadow_.alloc = read_.alloc;
 	shadow_.pagebm = read_.pagebm;
+	shadow_.ownerUnverified = read_.ownerUnverified;
       }
     catch (const std::bad_alloc &)
       {
@@ -772,18 +810,21 @@ namespace cub_volmap
 	shadow_.owner.resize (nread);
 	shadow_.alloc.resize (nread);
 	shadow_.pagebm.resize (nread);
+	shadow_.ownerUnverified.resize (nread);
       }
     const size_t ncopy = std::min (nread, shadow_.stab.size ());
     std::copy_n (read_.stab.begin (), ncopy, shadow_.stab.begin ());
     std::copy_n (read_.owner.begin (), ncopy, shadow_.owner.begin ());
     std::copy_n (read_.alloc.begin (), ncopy, shadow_.alloc.begin ());
     std::copy_n (read_.pagebm.begin (), ncopy, shadow_.pagebm.begin ());
+    std::copy_n (read_.ownerUnverified.begin (), ncopy, shadow_.ownerUnverified.begin ());
     if (shadow_.stab.size () > ncopy)
       {
 	std::fill (shadow_.stab.begin () + static_cast<ptrdiff_t> (ncopy), shadow_.stab.end (), 0);
 	std::fill (shadow_.owner.begin () + static_cast<ptrdiff_t> (ncopy), shadow_.owner.end (), -1);
 	std::fill (shadow_.alloc.begin () + static_cast<ptrdiff_t> (ncopy), shadow_.alloc.end (), 0);
 	std::fill (shadow_.pagebm.begin () + static_cast<ptrdiff_t> (ncopy), shadow_.pagebm.end (), 0);
+	std::fill (shadow_.ownerUnverified.begin () + static_cast<ptrdiff_t> (ncopy), shadow_.ownerUnverified.end (), 0);
       }
     writeNsectTotal_ = nsectTotal_;
     writeStabNPages_ = stabNPages_;
@@ -799,6 +840,7 @@ namespace cub_volmap
     std::copy (shadow_.owner.begin (), shadow_.owner.end (), read_.owner.begin ());
     std::copy (shadow_.alloc.begin (), shadow_.alloc.end (), read_.alloc.begin ());
     std::copy (shadow_.pagebm.begin (), shadow_.pagebm.end (), read_.pagebm.begin ());
+    std::copy (shadow_.ownerUnverified.begin (), shadow_.ownerUnverified.end (), read_.ownerUnverified.begin ());
   }
 
   void Volume::commitShadowBuffers () noexcept

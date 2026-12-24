@@ -535,43 +535,52 @@ namespace cub_volmap
 	  }
 	heapsProbed++;
 	iop.resize (static_cast<size_t> (hv->ioPageSize ()));
-	for (int guess = 1; guess <= 2; guess++)
+	PAGEID cands[2];
+	int ncands = 0;
+	if (hf.rootPage >= 0 && hf.rootPage < hv->totalPages ())
 	  {
-	    const long hpg = static_cast<long> (hf.vfid.fileid) + guess;
-	    if (hpg < 0 || hpg >= hv->totalPages ())
+	    cands[ncands++] = hf.rootPage;
+	  }
+	else
+	  {
+	    for (int guess = 1; guess <= 2; guess++)
 	      {
-		break;
+		const long hpg = static_cast<long> (hf.vfid.fileid) + guess;
+		if (hpg >= 0 && hpg < hv->totalPages ())
+		  {
+		    cands[ncands++] = static_cast<PAGEID> (hpg);
+		  }
 	      }
-	    if (!hv->readIoPage (static_cast<PAGEID> (hpg), iop.data ()))
+	  }
+	for (int ci = 0; ci < ncands; ci++)
+	  {
+	    const PAGEID hpg = cands[ci];
+	    if (!hv->readIoPage (hpg, iop.data ()))
 	      {
 		continue;
 	      }
 	    const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (iop.data ());
-	    if (pr->ptype != PAGE_HEAP || (pr->pflag & 0x3) != 0 || pr->pageid != static_cast<PAGEID> (hpg)
+	    if (pr->ptype != PAGE_HEAP || (pr->pflag & 0x3) != 0 || pr->pageid != hpg
 		|| pr->volid != hf.vfid.volid)
 	      {
 		continue;
 	      }
+	    if (classifyHeapSlot (*hv, iop.data (), 0) != HeapSlotKind::HeapHdrStats)
+	      {
+		continue;
+	      }
 	    const char *ud = iop.data () + prv;
-	    const auto *sp = reinterpret_cast<const SPAGE_HEADER *> (ud);
-	    if (sp->num_slots < 1)
-	      {
-		continue;
-	      }
 	    const int us = hv->userSize ();
-	    unsigned int wslot = 0;
-	    std::memcpy (&wslot, ud + us - 4, sizeof (wslot));
-	    const int off = static_cast<int> (wslot & 0x3FFF);
-	    const int ln = static_cast<int> ((wslot >> 14) & 0x3FFF);
-	    if (ln < 14 || off < 0 || off + ln > us)
+	    const auto *sl0 = reinterpret_cast<const SPAGE_SLOT *> (ud + us - sizeof (SPAGE_SLOT));
+	    if (sl0->offset_to_record == 0 || sl0->record_length < sizeof (HEAP_HDR_STATS_PREFIX)
+		|| static_cast<int> (sl0->offset_to_record) + static_cast<int> (sizeof (HEAP_HDR_STATS_PREFIX)) > us)
 	      {
 		continue;
 	      }
-	    int ofid = 0;
-	    short ovol = 0;
-	    std::memcpy (&ofid, ud + off + 8, sizeof (ofid));
-	    std::memcpy (&ovol, ud + off + 12, sizeof (ovol));
-	    if (ofid > 0 && ovol == ovf.vfid.volid && ofid == ovf.vfid.fileid)
+	    HEAP_HDR_STATS_PREFIX hdr{};
+	    std::memcpy (&hdr, ud + sl0->offset_to_record, sizeof (hdr));
+	    if (hdr.ovf_vfid.fileid > 0 && hdr.ovf_vfid.volid == ovf.vfid.volid
+		&& hdr.ovf_vfid.fileid == ovf.vfid.fileid)
 	      {
 		foundOwner = i;
 		break;
@@ -1136,11 +1145,81 @@ namespace cub_volmap
     return out;
   }
 
+  bool RecordInspector::isHeapBestspaceMapPage (const Volume &vol, const char *iopage) noexcept
+  {
+    const int prv = userAreaOffset ();
+    const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (iopage);
+    if (pr->ptype != PAGE_HEAP)
+      {
+	return false;
+      }
+    const int userSz = vol.userSize ();
+    const auto *sp = reinterpret_cast<const SPAGE_HEADER *> (iopage + prv);
+    const int physMax = userSz / static_cast<int> (sizeof (SPAGE_SLOT));
+    if (sp->num_slots < 1 || sp->num_slots > physMax)
+      {
+	return false;
+      }
+    const auto *slots = reinterpret_cast<const SPAGE_SLOT *> (iopage + prv + userSz - sizeof (SPAGE_SLOT));
+    const SPAGE_SLOT &sl0 = slots[0];
+    if (sl0.offset_to_record > 0 && sl0.record_length == sizeof (HEAP_CHAIN)
+	&& static_cast<int> (sl0.offset_to_record) + static_cast<int> (sizeof (HEAP_CHAIN)) <= userSz)
+      {
+	HEAP_CHAIN chain{};
+	std::memcpy (&chain, iopage + prv + sl0.offset_to_record, sizeof (chain));
+	return (chain.flags & HEAP_PAGE_FLAG_BESTSPACE) != 0;
+      }
+    return false;
+  }
+
+  HeapSlotKind RecordInspector::classifyHeapSlot (const Volume &vol, const char *iopage, int slotid) noexcept
+  {
+    const int prv = userAreaOffset ();
+    const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (iopage);
+    if (pr->ptype != PAGE_HEAP)
+      {
+	return HeapSlotKind::UserRecord;
+      }
+    const int userSz = vol.userSize ();
+    const auto *sp = reinterpret_cast<const SPAGE_HEADER *> (iopage + prv);
+    const int physMax = userSz / static_cast<int> (sizeof (SPAGE_SLOT));
+    if (sp->num_slots < 1 || sp->num_slots > physMax || slotid < 0 || slotid >= sp->num_slots)
+      {
+	return HeapSlotKind::UserRecord;
+      }
+    const auto *sl = reinterpret_cast<const SPAGE_SLOT *> (iopage + prv + userSz - sizeof (SPAGE_SLOT)) - slotid;
+    if (sl->offset_to_record == 0)
+      {
+	return HeapSlotKind::UserRecord;
+      }
+    if (slotid == 0)
+      {
+	if (sl->record_length == sizeof (HEAP_CHAIN))
+	  {
+	    return HeapSlotKind::HeapChain;
+	  }
+	if (sl->record_length > sizeof (HEAP_CHAIN))
+	  {
+	    return HeapSlotKind::HeapHdrStats;
+	  }
+	return HeapSlotKind::UserRecord;
+      }
+    if (slotid == 1 && isHeapBestspaceMapPage (vol, iopage))
+      {
+	return HeapSlotKind::BestspaceMap;
+      }
+    return HeapSlotKind::UserRecord;
+  }
+
   void RecordInspector::countPageDeadStats (const Volume &vol, const char *iopage, long &delOut, long &deadOut) const
   {
     const int prv = userAreaOffset ();
     const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (iopage);
     if ((pr->pflag & 0x3) != 0)
+      {
+	return;
+      }
+    if (pr->ptype == PAGE_HEAP && isHeapBestspaceMapPage (vol, iopage))
       {
 	return;
       }
@@ -1151,6 +1230,10 @@ namespace cub_volmap
       }
     for (int i = 0; i < sp->num_slots; i++)
       {
+	if (pr->ptype == PAGE_HEAP && i == 0)
+	  {
+	    continue;
+	  }
 	const auto *sl = reinterpret_cast<const SPAGE_SLOT *> (iopage + prv + vol.userSize () - sizeof (SPAGE_SLOT)) - i;
 	if (sl->record_type == REC_MARKDELETED || sl->record_type == REC_DELETED_WILL_REUSE
 	    || sl->offset_to_record == 0)
@@ -1301,7 +1384,11 @@ namespace cub_volmap
 
     const INT32 rawPurpose = readRawVolPurpose (base);
     std::string purposeStr;
-    if (rawPurpose == static_cast<INT32> (DB_TEMPORARY_DATA_PURPOSE))
+    if (vol.isPurposeUnknown ())
+      {
+	purposeStr = "unknown";
+      }
+    else if (rawPurpose == static_cast<INT32> (DB_TEMPORARY_DATA_PURPOSE))
       {
 	purposeStr = "TEMP";
       }
@@ -1416,10 +1503,22 @@ namespace cub_volmap
 			   static_cast<int> (vol.volId ()), page, slotid, oh.chunk_index, oh.total_data_length, nxt,
 			   static_cast<unsigned> (sl->record_length), static_cast<unsigned> (sl->offset_to_record));
 	  }
+	else if (pr->ptype == PAGE_HEAP
+		 && classifyHeapSlot (vol, iopage.data (), static_cast<int> (slotid)) != HeapSlotKind::UserRecord)
+	  {
+	    const HeapSlotKind kind = classifyHeapSlot (vol, iopage.data (), static_cast<int> (slotid));
+	    const char *label = (kind == HeapSlotKind::HeapHdrStats)   ? "heap header (HEAP_HDR_STATS)"
+				: (kind == HeapSlotKind::HeapChain)    ? "heap chain (HEAP_CHAIN)"
+								       : "bestspace map (HEAP_BSMAP)";
+	    std::snprintf (out, sizeof (out), "OID %d|%ld|%ld  %s  len %uB  off %uB",
+			   static_cast<int> (vol.volId ()), page, slotid, label,
+			   static_cast<unsigned> (sl->record_length), static_cast<unsigned> (sl->offset_to_record));
+	  }
 	else
 	  {
 	    const char *oosTag = "";
-	    if (pr->ptype == PAGE_HEAP && (sl->record_type == REC_HOME || sl->record_type == REC_NEWHOME)
+	    if (pr->ptype == PAGE_HEAP && vol.hasOosStorageFormat () && slotid > 0
+		&& (sl->record_type == REC_HOME || sl->record_type == REC_NEWHOME)
 		&& sl->record_length >= 8 && static_cast<int> (sl->offset_to_record) + 4 <= vol.userSize ())
 	      {
 		unsigned int w = 0;
@@ -1525,7 +1624,18 @@ namespace cub_volmap
 		       static_cast<int> (vol.volId ()), page, slotid,
 		       oh.chunk_index, oh.total_data_length, nxt);
       }
-    else if (pr->ptype == PAGE_HEAP && (sl->record_type == REC_HOME || sl->record_type == REC_NEWHOME)
+    else if (pr->ptype == PAGE_HEAP
+	     && classifyHeapSlot (vol, iopage.data (), static_cast<int> (slotid)) != HeapSlotKind::UserRecord)
+      {
+	const HeapSlotKind kind = classifyHeapSlot (vol, iopage.data (), static_cast<int> (slotid));
+	const char *label = (kind == HeapSlotKind::HeapHdrStats)   ? "heap header (HEAP_HDR_STATS)"
+			    : (kind == HeapSlotKind::HeapChain)    ? "heap chain (HEAP_CHAIN)"
+								   : "bestspace map (HEAP_BSMAP)";
+	std::snprintf (out, sizeof (out), "OID %d|%ld|%ld\n%s",
+		       static_cast<int> (vol.volId ()), page, slotid, label);
+      }
+    else if (pr->ptype == PAGE_HEAP && vol.hasOosStorageFormat () && slotid > 0
+	     && (sl->record_type == REC_HOME || sl->record_type == REC_NEWHOME)
 	     && sl->record_length >= 8 && static_cast<int> (sl->offset_to_record) + 4 <= vol.userSize ())
       {
 	unsigned int w = 0;
@@ -1622,11 +1732,26 @@ namespace cub_volmap
 	  {
 	    std::snprintf (cellinfo, sizeof (cellinfo), " | cell alloc %ld/%ld", allocPages, perPages);
 	  }
+	bool unverifiedCell = false;
+	const auto &vr = vol.read ();
+	const long s0 = p0 / kSectNPages;
+	const long s1 = (p0 + perPages - 1) / kSectNPages;
+	const long sLim = static_cast<long> (std::min<size_t> (static_cast<size_t> (vol.nSectTotal ()),
+								vr.ownerUnverified.size ()));
+	for (long s = std::max<long> (0, s0); s <= s1 && s < sLim; s++)
+	  {
+	    if (vr.ownerUnverified[static_cast<size_t> (s)] != 0)
+	      {
+		unverifiedCell = true;
+		break;
+	      }
+	  }
 	char buf[512];
-	std::snprintf (buf, sizeof (buf), "%s \xe2\x80\xba %s\x01%sVFID %d|%d%s | file: %d pages (%d user, %d free)%s",
+	std::snprintf (buf, sizeof (buf), "%s \xe2\x80\xba %s\x01%sVFID %d|%d%s | file: %d pages (%d user, %d free)%s%s",
 		       crumb, label, isFtab ? "#file-table page " : "",
 		       static_cast<int> (f.vfid.volid), static_cast<int> (f.vfid.fileid),
-		       peek.c_str (), f.nPageTotal, f.nPageUser, f.nPageFree, cellinfo);
+		       peek.c_str (), f.nPageTotal, f.nPageUser, f.nPageFree, cellinfo,
+		       unverifiedCell ? " (unverified - header vol skipped)" : "");
 	out = buf;
       }
     else if (state == '?')

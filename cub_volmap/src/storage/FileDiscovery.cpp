@@ -83,8 +83,9 @@ namespace cub_volmap
   }
 
   /* Returns true ONLY when the entire extdata chain completed cleanly to VPID_ISNULL
-   * without encountering a refresh-skipped volume. Returning false lets callers
-   * invalidate hdrLsa so partial tables are never cached across recovery. */
+   * without encountering a missing, refresh-skipped, or out-of-range volume/sector.
+   * Returning false lets callers invalidate hdrLsa so partial tables are never cached
+   * across volume arrival, recovery, or live extension. */
   bool FileDiscovery::walkExtdata (Volume &vol, const char *iopage, int offset, bool isPartial, int fileIdx,
 				   bool skipPreserved)
   {
@@ -197,6 +198,10 @@ namespace cub_volmap
 			  }
 		      }
 		  }
+	      }
+	    else
+	      {
+		sawSkippedVol = true;
 	      }
 	  }
 
@@ -487,6 +492,7 @@ namespace cub_volmap
 
     VPID cur = first;
     int registered = 0;
+    bool sawSkippedItem = false;
     std::vector<VPID> seen;
 
     for (int guard = 0; guard < 4096 && !VPID_ISNULL (&cur); guard++)
@@ -542,6 +548,7 @@ namespace cub_volmap
 	    Volume *fv = vols_.findByVolId (it.volid);
 	    if (fv == nullptr)
 	      {
+		sawSkippedItem = true;
 		continue;
 	      }
 	    int idx = files_.writeFind (it.volid, it.fileid);
@@ -549,15 +556,18 @@ namespace cub_volmap
 	      {
 		if (fv->refreshSkipped ())
 		  {
+		    sawSkippedItem = true;
 		    continue;
 		  }
 		if (!readFileHeader (fv, it.fileid, FILE_LAST, hpage.data ()))
 		  {
+		    sawSkippedItem = true;
 		    continue;
 		  }
 		idx = tryFileHeader (*fv, it.fileid, hpage.data ());
 		if (idx < 0)
 		  {
+		    sawSkippedItem = true;
 		    continue;
 		  }
 		registered++;
@@ -582,6 +592,10 @@ namespace cub_volmap
 		  }
 		fe.tracked = 0;
 	      }
+	  }
+	if (sawSkippedItem)
+	  {
+	    invalidateTrackerCache ();
 	  }
       }
     else
@@ -852,6 +866,7 @@ namespace cub_volmap
       {
 	pass1Active_ = false;
       }
+    invalidateTrackerCache ();
     scanSliceGen_.fetch_add (1, std::memory_order_release);
   }
 
@@ -1311,6 +1326,7 @@ namespace cub_volmap
     /* Mark invalidated / identity-changed file indices during the fi loop and sweep skipped
      * volumes once before the delta probe (O(D + S_skip) instead of O(D * S_skip)). */
     std::vector<uint8_t> clearedOwners;
+    std::vector<int> skippedHdrFiles;
     bool anyCleared = false;
     auto clearSkippedOwners = [&] (int fi) {
       if (!anySkipped || fi < 0 || fi >= existingCount)
@@ -1338,6 +1354,7 @@ namespace cub_volmap
 	  Volume *sv = vols_.findByVolId (sr.volid);
 	  if (sv == nullptr || sr.sectid < 0 || sr.sectid >= sv->writeNSectTotal ())
 	    {
+	      staleSect = true;
 	      continue;
 	    }
 	  auto &w = sv->write ();
@@ -1412,6 +1429,7 @@ namespace cub_volmap
 	if (vol->refreshSkipped ())
 	  {
 	    reapplySects (f, fi, false, true);
+	    skippedHdrFiles.push_back (fi);
 	    rfCached_++;
 	    continue;
 	  }
@@ -1464,11 +1482,14 @@ namespace cub_volmap
 		continue;
 	      }
 	    clearSkippedOwners (fi);
-	    const bool justTracked = (trackerState () == 1 && f.trkSeen == trkGen_ && f.tracked != 0);
+	    const bool justTracked
+		= (rfTrackerWalked_ && trackerState () == 1 && f.trkSeen == trkGen_ && f.tracked != 0);
 	    const unsigned char savedTracked = f.tracked;
 	    const unsigned savedTrkSeen = f.trkSeen;
 	    f.fillFromHeader (*fhead);
-	    if (justTracked)
+	    const bool badDeletedReuse
+		= (justTracked && savedTracked == 2 && f.ftype != FILE_HEAP && f.ftype != FILE_HEAP_REUSE_SLOTS);
+	    if (justTracked && !badDeletedReuse)
 	      {
 		f.tracked = savedTracked;
 		f.trkSeen = savedTrkSeen;
@@ -1477,6 +1498,10 @@ namespace cub_volmap
 	      {
 		f.tracked = 0;
 		f.trkSeen = 0;
+		if (!rfTrackerWalked_ || badDeletedReuse)
+		  {
+		    invalidateTrackerCache ();
+		  }
 	      }
 	  }
 	f.nPageTotal = fhead->n_page_total;
@@ -1568,6 +1593,42 @@ namespace cub_volmap
 		continue;
 	      }
 	    probeSector (vol, sct, iopage.data (), 1);
+	  }
+      }
+
+    /* Low-priority fallback for live files whose header volume was refresh-skipped:
+     * only claim sectors on readable volumes that remain unowned after live walks and
+     * the delta probe, and mark them unverified so UI/JSON distinguish them cleanly. */
+    for (int fi : skippedHdrFiles)
+      {
+	FileEntry &f = files_.writeAt (fi);
+	if (f.isTombstone ())
+	  {
+	    continue;
+	  }
+	for (const auto &sr : f.sects)
+	  {
+	    Volume *sv = vols_.findByVolId (sr.volid);
+	    if (sv == nullptr || sv->refreshSkipped () || sr.sectid < 0 || sr.sectid >= sv->writeNSectTotal ())
+	      {
+		continue;
+	      }
+	    auto &w = sv->write ();
+	    const size_t sid = static_cast<size_t> (sr.sectid);
+	    if (!w.stab[sid] || w.owner[sid] != -1)
+	      {
+		continue;
+	      }
+	    const int np = __builtin_popcountll (sr.bitmap);
+	    w.owner[sid] = fi;
+	    w.pagebm[sid] = sr.bitmap;
+	    w.alloc[sid] = np;
+	    if (sid < w.ownerUnverified.size ())
+	      {
+		w.ownerUnverified[sid] = 1;
+	      }
+	    f.sectorsSeen++;
+	    f.allocPages += np;
 	  }
       }
     publishDupStats ();

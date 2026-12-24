@@ -333,7 +333,7 @@ namespace cub_volmap
 	    continue;
 	  }
 	const auto &r = vol.read ();
-	long res = 0, switches = 0, unknown2 = 0;
+	long res = 0, switches = 0, unknown2 = 0, unverifiedOwners = 0;
 	int64_t alloc = 0;
 	for (DKNSECTS s = 0; s < vol.nSectTotal (); s++)
 	  {
@@ -343,6 +343,10 @@ namespace cub_volmap
 	    if (r.stab[sid] && r.owner[sid] < 0 && !vol.isSystemSector (s))
 	      {
 		unknown2++;
+	      }
+	    if (sid < r.ownerUnverified.size () && r.ownerUnverified[sid] != 0)
+	      {
+		unverifiedOwners++;
 	      }
 	    if (s > 0 && r.owner[sid] >= 0 && r.owner[sid - 1] >= 0 && r.owner[sid] != r.owner[sid - 1])
 	      {
@@ -438,9 +442,14 @@ namespace cub_volmap
 	      {
 		std::snprintf (mapinfo, sizeof (mapinfo), " (map shows %ld)", visibleSwitches);
 	      }
+	    char uvinfo[40] = "";
+	    if (unverifiedOwners > 0)
+	      {
+		std::snprintf (uvinfo, sizeof (uvinfo), ", unverified %ld", unverifiedOwners);
+	      }
 	    std::fprintf (fp,
-			  "%spages unknown reserved / %lld allocated (idle unknown)  owner switches %ld%s  unknown n/a%s\n",
-			  opts_.plain ? "" : ansi::kDim, static_cast<long long> (alloc), switches, mapinfo,
+			  "%spages unknown reserved / %lld allocated (idle unknown)  owner switches %ld%s  unknown n/a%s%s\n",
+			  opts_.plain ? "" : ansi::kDim, static_cast<long long> (alloc), switches, mapinfo, uvinfo,
 			  opts_.plain ? "" : ansi::kReset);
 	  }
 	else
@@ -458,11 +467,16 @@ namespace cub_volmap
 	      {
 		std::snprintf (mapinfo, sizeof (mapinfo), " (map shows %ld)", visibleSwitches);
 	      }
-	    std::fprintf (fp, "%spages %lld reserved / %lld allocated (idle %s)  owner switches %ld%s  unknown %ld%s\n",
+	    char uvinfo[40] = "";
+	    if (unverifiedOwners > 0)
+	      {
+		std::snprintf (uvinfo, sizeof (uvinfo), ", unverified %ld", unverifiedOwners);
+	      }
+	    std::fprintf (fp, "%spages %lld reserved / %lld allocated (idle %s)  owner switches %ld%s  unknown %ld%s%s\n",
 			  opts_.plain ? "" : ansi::kDim, static_cast<long long> (res) * kSectNPages,
 			  static_cast<long long> (alloc),
 			  FormatUtil::humanBytes ((idlep > 0 ? idlep : 0) * vol.ioPageSize ()).c_str (),
-			  switches, mapinfo, unknown2, opts_.plain ? "" : ansi::kReset);
+			  switches, mapinfo, unknown2, uvinfo, opts_.plain ? "" : ansi::kReset);
 	  }
 
 	if (switches > 100 && visibleSwitches * 10 < switches)

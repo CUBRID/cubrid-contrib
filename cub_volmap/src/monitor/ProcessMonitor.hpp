@@ -48,6 +48,7 @@ namespace cub_volmap
       const ProcessSnapshot &snapshot () const noexcept { return snap_; }
 
       std::string serverStateDescription (int shutdownState) const;
+      std::string serverStateDetail (int shutdownState) const;
       const char *serverStateName () const noexcept;
       bool holdReason (std::string &reasonOut) const;
 

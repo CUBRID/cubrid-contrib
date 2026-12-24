@@ -191,11 +191,20 @@ namespace cub_volmap
 
   WorkerPool::WorkerATask WorkerPool::selectWorkerATaskLocked (WorkerAContext &ctx)
   {
-    if (ctx.commitPending && ctx.shadowListGen != listGen_ && ctx.shadowOwner != ShadowOwner::Progressive)
+    if (ctx.commitPending && ctx.shadowListGen != listGen_)
       {
+	const bool wasProg = (ctx.shadowOwner == ShadowOwner::Progressive);
 	resetShadowWrites ();
 	ctx.commitPending = false;
 	ctx.shadowOwner = ShadowOwner::None;
+	if (wasProg && discovery_.isScanActive ())
+	  {
+	    discovery_.beginProgressive ();
+	    if (discovery_.files ().count () == 0)
+	      {
+		discovery_.resetTrackerState ();
+	      }
+	  }
       }
     if (ctx.commitPending && (ctx.shadowOwner == ShadowOwner::Progressive || !aRefreshReq_))
       {
@@ -256,8 +265,15 @@ namespace cub_volmap
       }
   }
 
-  void WorkerPool::runPendingCommit (WorkerAContext &ctx)
+  void WorkerPool::runPendingCommit (WorkerAContext &ctx, unsigned curListGen)
   {
+    {
+      std::lock_guard<std::mutex> lk (aMx_);
+      if (ctx.shadowListGen != curListGen || ctx.shadowListGen != listGen_)
+	{
+	  return;
+	}
+    }
     std::unique_lock<std::mutex> pubLock (pubMx_);
     if (!waitUiIdle (pubLock, 50))
       {
@@ -478,7 +494,7 @@ namespace cub_volmap
 	    switch (task.state)
 	      {
 	      case WorkerAState::CommitPending:
-		runPendingCommit (ctx);
+		runPendingCommit (ctx, task.listGen);
 		break;
 	      case WorkerAState::Refreshing:
 		runRefreshTask (ctx, task.listGen);

@@ -17,8 +17,8 @@
 # release.sh - build and package a cub_volmap release for GitHub Releases.
 #
 #   1. builds the release binary with tools/build_musl.sh: fully static against
-#      musl, no kernel floor, so the one file runs on every x86-64 Linux from
-#      RHEL/CentOS 6 on without installing anything (VOLMAP_VERSION=<version>),
+#      musl, no kernel floor, so the one file runs on x86-64 Linux without
+#      installing anything (actual RHEL/CentOS 6 / kernel 2.6.32 runtime unverified; VOLMAP_VERSION=<version>),
 #   2. checks --version / --help, PT_INTERP absence and NT_GNU_ABI_TAG absence,
 #   3. packages dist/cub_volmap-<version>-linux-x86_64.tar.gz (+ .sha256) with
 #      LICENSE, NOTICE, README.md and docs/usage.md, and also dist/cub_volmap
@@ -72,6 +72,11 @@ case "$VERSION" in
   "") echo "release: version required, e.g. sh tools/release.sh 0.7" >&2; exit 1 ;;
   v*) echo "release: give the version without a leading 'v' (got '$VERSION')" >&2; exit 1 ;;
 esac
+NL='
+'
+case "$VERSION" in
+  *"$NL"*) echo "release: version must not contain newlines" >&2; exit 1 ;;
+esac
 if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.-]+)?$'; then
   echo "release: version must look like 0.7, 0.7.1 or 0.8.0-rc1 (got '$VERSION')" >&2
   exit 1
@@ -105,6 +110,7 @@ if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     echo "release: warning: uncommitted changes in the release tree" >&2
   fi
 fi
+# shellcheck disable=SC2016
 DEFAULT_VER=$(sed -n 's/^VOLMAP_VERSION=\${VOLMAP_VERSION:-\(.*\)}$/\1/p' "$SELF/build_standalone.sh")
 if [ -n "$DEFAULT_VER" ] && [ "$DEFAULT_VER" != "$VERSION" ]; then
   echo "release: note: build_standalone.sh default version is $DEFAULT_VER, releasing $VERSION" >&2
@@ -147,7 +153,7 @@ if readelf -n "$BIN" 2>/dev/null | grep -q NT_GNU_ABI_TAG; then
     echo "release: NT_GNU_ABI_TAG present - this is not a musl build" >&2; exit 1
   fi
 else
-  echo "  ok  no NT_GNU_ABI_TAG (no kernel floor: RHEL/CentOS 6+)"
+  echo "  ok  no NT_GNU_ABI_TAG (no kernel floor; actual RHEL/CentOS 6 runtime unverified)"
 fi
 if command -v strip >/dev/null 2>&1; then
   strip "$BIN"
@@ -172,6 +178,7 @@ if tar --version 2>/dev/null | grep -q GNU; then
   TAR_OPTS="$TAR_OPTS --sort=name"
   [ -n "$MTIME" ] && TAR_OPTS="$TAR_OPTS --mtime=@$MTIME"
 fi
+# shellcheck disable=SC2086
 ( cd "$DIST" && tar $TAR_OPTS -czf "$TARBALL" "$STAGE_NAME" )
 ( cd "$DIST" && sha256sum "$(basename "$TARBALL")" > "$TARBALL.sha256" )
 SHA=$(cut -d' ' -f1 "$TARBALL.sha256")
@@ -207,7 +214,7 @@ Read-only, zero-lock visualizer and inspector for CUBRID volume files.
 
 ## Install
 
-One static Linux x86-64 binary. No library to install; runs on RHEL/CentOS 6 (kernel 2.6.32) and every later distribution.
+One static Linux x86-64 binary (musl, no \`PT_INTERP\`, no \`NT_GNU_ABI_TAG\` kernel floor). Actual runtime on RHEL/CentOS 6 (kernel 2.6.32) is unverified.
 
 \`\`\`sh
 # binary only

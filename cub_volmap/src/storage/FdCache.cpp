@@ -21,10 +21,46 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace cub_volmap
 {
+  namespace
+  {
+    int openVerified (const Volume &vol) noexcept
+    {
+      const int fd = open (vol.path ().c_str (), O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+	{
+	  return -1;
+	}
+      if (vol.inodeNum () != 0)
+	{
+	  struct stat st{};
+	  if (fstat (fd, &st) != 0 || !vol.sameInode (st))
+	    {
+	      const int err = (errno != 0) ? errno : ESTALE;
+	      close (fd);
+	      errno = (vol.inodeNum () != 0) ? ESTALE : err;
+	      return -1;
+	    }
+	}
+      return fd;
+    }
+
+    ssize_t preadRetry (int fd, void *buf, size_t len, off_t off) noexcept
+    {
+      ssize_t n = 0;
+      do
+	{
+	  n = ::pread (fd, buf, len, off);
+	}
+      while (n < 0 && errno == EINTR);
+      return n;
+    }
+  } // namespace
+
   void FdCache::setPinned (bool pinned) noexcept
   {
     std::lock_guard<std::mutex> lk (pinMx_);
@@ -78,7 +114,7 @@ namespace cub_volmap
 		errno = EMFILE;
 		return -1;
 	      }
-	    fd = open (vol.path ().c_str (), O_RDONLY | O_CLOEXEC);
+	    fd = openVerified (vol);
 	    if (fd >= 0)
 	      {
 		vol.setRawFd (fd);
@@ -129,7 +165,7 @@ namespace cub_volmap
     int fd = vol.rawFd ();
     if (fd < 0)
       {
-	fd = open (vol.path ().c_str (), O_RDONLY | O_CLOEXEC);
+	fd = openVerified (vol);
 	vol.setRawFd (fd);
       }
     slots_[0] = (fd >= 0) ? &vol : nullptr;
@@ -143,16 +179,16 @@ namespace cub_volmap
 	const int fd = acquire (vol);
 	if (fd >= 0)
 	  {
-	    return ::pread (fd, buf, len, off);
+	    return preadRetry (fd, buf, len, off);
 	  }
 	/* Overflow volume (when volumes > RLIMIT_NOFILE - 64): short-lived open/pread/close
 	 * so FD count stays bounded without racing with other worker threads. */
-	const int tmpFd = open (vol.path ().c_str (), O_RDONLY | O_CLOEXEC);
+	const int tmpFd = openVerified (vol);
 	if (tmpFd < 0)
 	  {
 	    return -1;
 	  }
-	const ssize_t n = ::pread (tmpFd, buf, len, off);
+	const ssize_t n = preadRetry (tmpFd, buf, len, off);
 	const int saved = errno;
 	close (tmpFd);
 	errno = saved;
@@ -160,7 +196,7 @@ namespace cub_volmap
       }
 
     const int fd = acquire (vol);
-    return (fd >= 0) ? ::pread (fd, buf, len, off) : -1;
+    return (fd >= 0) ? preadRetry (fd, buf, len, off) : -1;
   }
 
   void FdCache::release (Volume &vol) noexcept

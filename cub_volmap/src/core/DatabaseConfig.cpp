@@ -501,118 +501,209 @@ namespace cub_volmap
     return found;
   }
 
+  namespace
+  {
+    std::string resolveCubridConfPath ()
+    {
+      const char *env = std::getenv ("CUBRID_CONF_FILE");
+      if (env != nullptr && env[0] != '\0')
+	{
+	  return env;
+	}
+      const char *root = std::getenv ("CUBRID");
+      if (root == nullptr || root[0] == '\0')
+	{
+	  return "";
+	}
+      return std::string (root) + "/conf/cubrid.conf";
+    }
+
+    bool readConfParam (const std::string &confPath, const std::string &dbName, const char *paramName,
+			std::string &valOut)
+    {
+      valOut.clear ();
+      if (confPath.empty () || paramName == nullptr)
+	{
+	  return false;
+	}
+      FILE *fp = std::fopen (confPath.c_str (), "r");
+      if (fp == nullptr)
+	{
+	  return false;
+	}
+
+      const size_t plen = std::strlen (paramName);
+      const std::string wantSection = "[@" + dbName + "]";
+      bool inCommon = false;
+      bool inDb = false;
+      bool fromDb = false;
+      bool found = false;
+      char line[PATH_MAX + 64];
+
+      while (std::fgets (line, sizeof (line), fp) != nullptr)
+	{
+	  char *s = line;
+	  while (*s == ' ' || *s == '\t')
+	    {
+	      s++;
+	    }
+	  if (*s == '#' || *s == '\n' || *s == '\0')
+	    {
+	      continue;
+	    }
+	  if (*s == '[')
+	    {
+	      char *e = std::strchr (s, ']');
+	      if (e != nullptr)
+		{
+		  e[1] = '\0';
+		}
+	      inCommon = (strncasecmp (s, "[common]", 8) == 0);
+	      inDb = (!dbName.empty () && strcasecmp (s, wantSection.c_str ()) == 0);
+	      continue;
+	    }
+	  if ((!inCommon && !inDb) || strncasecmp (s, paramName, plen) != 0)
+	    {
+	      continue;
+	    }
+	  s += plen;
+	  while (*s == ' ' || *s == '\t')
+	    {
+	      s++;
+	    }
+	  if (*s != '=')
+	    {
+	      continue;
+	    }
+	  s++;
+	  while (*s == ' ' || *s == '\t')
+	    {
+	      s++;
+	    }
+	  char *e = s;
+	  if (*s == '"' || *s == '\'')
+	    {
+	      const char q = *s++;
+	      e = s;
+	      while (*e != '\0' && *e != q)
+		{
+		  e++;
+		}
+	    }
+	  else
+	    {
+	      while (*e != '\0' && *e != '#' && *e != ';' && *e != '\n' && *e != '\r')
+		{
+		  e++;
+		}
+	      while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
+		{
+		  e--;
+		}
+	    }
+	  *e = '\0';
+	  if (*s == '\0')
+	    {
+	      continue;
+	    }
+	  if (inDb || !fromDb)
+	    {
+	      valOut = s;
+	      found = true;
+	      fromDb = inDb;
+	    }
+	}
+      std::fclose (fp);
+      return found;
+    }
+  } // namespace
+
   bool DatabaseConfig::readTempVolumePath (const std::string &dbName, std::string &pathOut)
   {
-    pathOut.clear ();
-    std::string confPath;
-    const char *env = std::getenv ("CUBRID_CONF_FILE");
-    if (env != nullptr && env[0] != '\0')
-      {
-	confPath = env;
-      }
-    else
-      {
-	const char *root = std::getenv ("CUBRID");
-	if (root == nullptr || root[0] == '\0')
-	  {
-	    return false;
-	  }
-	confPath = std::string (root) + "/conf/cubrid.conf";
-      }
+    return readConfParam (resolveCubridConfPath (), dbName, "temp_volume_path", pathOut);
+  }
 
-    FILE *fp = std::fopen (confPath.c_str (), "r");
-    if (fp == nullptr)
+  bool DatabaseConfig::readTdeKeysFilePath (const std::string &dbName, std::string &pathOut)
+  {
+    return readConfParam (resolveCubridConfPath (), dbName, "tde_keys_file_path", pathOut);
+  }
+
+  bool DatabaseConfig::readHaCopyLogBase (const std::string &dbName, std::string &pathOut)
+  {
+    pathOut.clear ();
+    const char *root = std::getenv ("CUBRID");
+    if (root == nullptr || root[0] == '\0')
       {
 	return false;
       }
-
-    const std::string wantSection = "[@" + dbName + "]";
-    bool inCommon = false;
-    bool inDb = false;
-    bool fromDb = false;
-    bool found = false;
-    char line[PATH_MAX + 64];
-
-    while (std::fgets (line, sizeof (line), fp) != nullptr)
-      {
-	char *s = line;
-	while (*s == ' ' || *s == '\t')
-	  {
-	    s++;
-	  }
-	if (*s == '#' || *s == '\n' || *s == '\0')
-	  {
-	    continue;
-	  }
-	if (*s == '[')
-	  {
-	    char *e = std::strchr (s, ']');
-	    if (e != nullptr)
-	      {
-		e[1] = '\0';
-	      }
-	    inCommon = (strncasecmp (s, "[common]", 8) == 0);
-	    inDb = (!dbName.empty () && strcasecmp (s, wantSection.c_str ()) == 0);
-	    continue;
-	  }
-	if (!inCommon && !inDb)
-	  {
-	    continue;
-	  }
-	if (strncasecmp (s, "temp_volume_path", 16) != 0)
-	  {
-	    continue;
-	  }
-	s += 16;
-	while (*s == ' ' || *s == '\t')
-	  {
-	    s++;
-	  }
-	if (*s != '=')
-	  {
-	    continue;
-	  }
-	s++;
-	while (*s == ' ' || *s == '\t')
-	  {
-	    s++;
-	  }
-	char *e = s;
-	if (*s == '"' || *s == '\'')
-	  {
-	    const char q = *s++;
-	    e = s;
-	    while (*e != '\0' && *e != q)
-	      {
-		e++;
-	      }
-	  }
-	else
-	  {
-	    while (*e != '\0' && *e != '#' && *e != ';' && *e != '\n' && *e != '\r')
-	      {
-		e++;
-	      }
-	    while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
-	      {
-		e--;
-	      }
-	  }
-	*e = '\0';
-	if (*s == '\0')
-	  {
-	    continue;
-	  }
-	if (inDb || !fromDb)
-	  {
-	    pathOut = s;
-	    found = true;
-	    fromDb = inDb;
-	  }
-      }
-    std::fclose (fp);
-    return found;
+    return readConfParam (std::string (root) + "/conf/cubrid_ha.conf", dbName, "ha_copy_log_base", pathOut);
   }
+
+  namespace
+  {
+    bool isValidCubridRelease (const char *s, size_t len) noexcept
+    {
+      if (s == nullptr || len < 3)
+	{
+	  return false;
+	}
+      size_t p = 0;
+      if (!std::isdigit (static_cast<unsigned char> (s[p])))
+	{
+	  return false;
+	}
+      int64_t maj = 0;
+      while (p < len && std::isdigit (static_cast<unsigned char> (s[p])))
+	{
+	  maj = maj * 10 + (s[p] - '0');
+	  if (maj > 99)
+	    {
+	      return false;
+	    }
+	  p++;
+	}
+      if (p >= len || s[p] != '.')
+	{
+	  return false;
+	}
+      p++;
+      if (p >= len || !std::isdigit (static_cast<unsigned char> (s[p])))
+	{
+	  return false;
+	}
+      int64_t min = 0;
+      while (p < len && std::isdigit (static_cast<unsigned char> (s[p])))
+	{
+	  min = min * 10 + (s[p] - '0');
+	  if (min > 99)
+	    {
+	      return false;
+	    }
+	  p++;
+	}
+      if (maj < 8 || maj > 99 || min < 0 || min > 99)
+	{
+	  return false;
+	}
+      while (p < len)
+	{
+	  if (s[p] != '.')
+	    {
+	      return false;
+	    }
+	  p++;
+	  if (p >= len || !std::isdigit (static_cast<unsigned char> (s[p])))
+	    {
+	      return false;
+	    }
+	  while (p < len && std::isdigit (static_cast<unsigned char> (s[p])))
+	    {
+	      p++;
+	    }
+	}
+      return true;
+    }
+  } // namespace
 
   LogHeaderInfo DatabaseConfig::readActiveLogHeaderFromPath (const std::string &lgatPath)
   {
@@ -658,7 +749,8 @@ namespace cub_volmap
 	  {
 	    j++;
 	  }
-	if (j - i >= 3 && j - i < 15 && j < n && buf[j] == '\0' && std::memchr (buf + i, '.', j - i) != nullptr)
+	if (j - i >= 3 && j - i < 15 && j < n && buf[j] == '\0'
+	    && isValidCubridRelease (reinterpret_cast<const char *> (buf + i), j - i))
 	  {
 	    LogHeaderInfo cand;
 	    cand.release.assign (reinterpret_cast<const char *> (buf + i), j - i);
@@ -673,6 +765,7 @@ namespace cub_volmap
 		    && buf[i + 24] <= 1)
 		  {
 		    cand.shutdownState = buf[i + 24];
+		    cand.verified = true;
 		    return cand;
 		  }
 	      }

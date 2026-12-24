@@ -60,9 +60,9 @@ namespace cub_volmap
   {
     uint64_t raw = 0;
     std::memcpy (&raw, iopage + offsetof (FILEIO_PAGE_RESERVED, lsa), sizeof (raw));
-    if (pageId (raw) == -2 && offset (raw) == -2)
+    if (raw == kNull || (pageId (raw) == -2 && offset (raw) == -2))
       {
-	return 0; // PGBUF_TEMP_LSA never changes
+	return 0; // never cache NULL_LSA or PGBUF_TEMP_LSA
       }
     return raw;
   }

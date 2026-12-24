@@ -3,8 +3,17 @@ volmap — CUBRID volume file mapping viewer
 
 Copyright 2016 CUBRID Corporation
 
-Licensed under the Apache License, Version 2.0 (see LICENSE) — the same license
-as the CUBRID engine and this repository.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 
 유래 / Provenance
 -----------------
@@ -27,18 +36,29 @@ as the CUBRID engine and this repository.
 링크 방식 / Linking
 -------------------
 
-빌드 산출물(cub_volmap)의 링크 방식은 빌드 호스트에 따라 다르며, 빌드 끝에
-어느 쪽인지 출력됩니다(직접 확인: ldd cub_volmap).
+빌드 산출물(cub_volmap)의 링크 방식은 사용한 빌드 스크립트와 빌드 호스트에 따라 다르며,
+빌드 끝에 어느 쪽인지 출력됩니다(직접 확인: ldd cub_volmap).
 
-  완전 정적   glibc-static 이 있을 때. glibc(LGPL-2.1)가 바이너리에 들어가므로,
-              제3자에게 배포할 때는 LGPL-2.1 §6 의 의무가 따릅니다.
-  동적 폴백   glibc-static 이 없을 때. glibc 를 실행 시점에 대상 시스템에서
-              불러오므로 위 의무는 해당하지 않습니다. 대신 빌드 호스트의 glibc
-              이상이 필요합니다.
+  musl 정적 릴리스 (tools/build_musl.sh, 공식 릴리스 기본)
+    musl libc(MIT License, https://musl.libc.org/) 및 GCC libstdc++/libgcc
+    (GPL-3.0 with GCC Runtime Library Exception 3.1)가 정적 링크됩니다.
+    glibc 는 링크되지 않습니다.
+
+  glibc 완전 정적 (tools/build_standalone.sh + glibc-static, tools/release.sh --glibc)
+    개발용 경로이며 공식 릴리스 산출물이 아닙니다. glibc(LGPL-2.1)가 정적 링크되므로,
+    이 산출물을 제3자에게 재배포할 경우 LGPL-2.1 §6(재링크 가능 수단 제공 등) 및
+    LGPL-2.1 라이선스 전문 동봉 의무가 따릅니다.
+
+  glibc 동적 폴백 (glibc-static 미설치 시 tools/build_standalone.sh)
+    실행 시점에 대상 시스템의 glibc 를 동적 링크합니다. 대신 빌드 호스트의 glibc
+    이상이 필요합니다.
 
 Third-party
 -----------
 
-third_party/cubrid_headers/ 에 CUBRID 프로젝트의 Apache-2.0 헤더 16개와
-독립 빌드용 생성·스텁 헤더 4개가 포함돼 있습니다. 그 밖의 외부 코드나
-라이브러리는 포함하지 않습니다.
+- third_party/cubrid_headers/: CUBRID 프로젝트의 Apache-2.0 헤더 16개 및 독립 빌드용
+  생성·스텁 헤더 4개.
+- 공식 릴리스 바이너리(tools/build_musl.sh): musl libc (MIT License, Copyright
+  2005-2020 Rich Felker, et al.) 및 GCC libstdc++/libgcc (GPL-3.0 with GCC Runtime
+  Library Exception 3.1)가 정적 링크됩니다.
+- 그 밖의 외부 소스 코드는 저장소에 포함하지 않습니다.

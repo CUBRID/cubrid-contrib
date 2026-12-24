@@ -85,12 +85,20 @@ namespace cub_volmap
   }
 
   static_assert (sizeof (DB_VOLPURPOSE) == sizeof (INT32), "DB_VOLPURPOSE size mismatch");
+  static_assert (sizeof (DB_VOLTYPE) == sizeof (INT32), "DB_VOLTYPE size mismatch");
   static_assert (sizeof (FILE_TYPE) == sizeof (INT32), "FILE_TYPE size mismatch");
 
   inline INT32 readRawVolPurpose (const char *vhdrBase) noexcept
   {
     INT32 raw = 0;
     std::memcpy (&raw, vhdrBase + offsetof (DISK_VOLUME_HEADER, purpose), sizeof (raw));
+    return raw;
+  }
+
+  inline INT32 readRawVolType (const char *vhdrBase) noexcept
+  {
+    INT32 raw = 0;
+    std::memcpy (&raw, vhdrBase + offsetof (DISK_VOLUME_HEADER, type), sizeof (raw));
     return raw;
   }
 

@@ -14,9 +14,10 @@
 #   workflow_dispatch                -> build + package for the given version, no release
 #
 # The release binary is linked statically against musl (tools/build_musl.sh fetches
-# the pinned musl.cc cross toolchain), so one file runs on every x86-64 Linux from
-# RHEL/CentOS 6 (kernel 2.6.32) on with nothing to install. The build job proves it
-# by running the binary inside a centos:6 container.
+# the pinned musl.cc cross toolchain) with no PT_INTERP and no NT_GNU_ABI_TAG kernel
+# floor. The centos:6 container step only checks that the binary runs without shared
+# libraries in an old distro userspace (the container shares the runner's host kernel;
+# actual RHEL/CentOS 6 / kernel 2.6.32 runtime is unverified).
 name: cub_volmap release
 
 on:
@@ -35,7 +36,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TOOL_DIR: cub_volmap
@@ -65,6 +66,10 @@ jobs:
             *)
               v="0.0.0-pr${PR_NUMBER}" ;;
           esac
+          if [[ "$v" == *$'\n'* || "$v" == *$'\r'* ]] || ! [[ "$v" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid version input" >&2
+            exit 1
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "building cub_volmap $v"
 
@@ -112,6 +117,8 @@ jobs:
   release:
     name: Create draft GitHub Release
     needs: build
+    permissions:
+      contents: write
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cub_volmap-v')
     runs-on: ubuntu-latest
     steps:

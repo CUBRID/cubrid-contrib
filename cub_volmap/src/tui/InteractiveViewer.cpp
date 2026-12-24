@@ -803,7 +803,10 @@ namespace cub_volmap
   void
   InteractiveViewer::drawBottomFrameLine (const Volume &vol) const
   {
-    const char *vclass = vol.isRuntimeTempFile () ? "temp temp" : vol.isTempPurpose () ? "perm temp" : "perm";
+    const char *vclass = vol.isPurposeUnknown () ? "unknown"
+			 : vol.isRuntimeTempFile () ? "temp temp"
+			 : vol.isTempPurpose () ? "perm temp"
+			 : "perm";
     char vt[256];
     std::snprintf (vt, sizeof (vt), "%s vol %d: %s", vclass, static_cast<int> (vol.volId ()), vol.path ().c_str ());
 
@@ -1547,7 +1550,13 @@ namespace cub_volmap
     tcsetattr (0, TCSANOW, &t2);
     while (n < cap - 1)
       {
-	if (read (0, &seq[n], 1) <= 0)
+	ssize_t rr = 0;
+	do
+	  {
+	    rr = read (0, &seq[n], 1);
+	  }
+	while (rr < 0 && errno == EINTR);
+	if (rr <= 0)
 	  {
 	    break;
 	  }
@@ -2040,6 +2049,28 @@ namespace cub_volmap
 	std::snprintf (eb, sizeof (eb), "  warning: last refresh skipped vol %d sector table (%s)",
 	               static_cast<int> (failVol), std::strerror (failErrno));
 	lines.emplace_back (eb);
+      }
+    for (int vi = 0; vi < vols_.count (); vi++)
+      {
+	const Volume &v = vols_.at (vi);
+	const auto &vr = v.read ();
+	long uvCount = 0;
+	const size_t lim = std::min<size_t> (static_cast<size_t> (v.nSectTotal ()), vr.ownerUnverified.size ());
+	for (size_t sid = 0; sid < lim; sid++)
+	  {
+	    if (vr.ownerUnverified[sid] != 0)
+	      {
+		uvCount++;
+	      }
+	  }
+	if (uvCount > 0)
+	  {
+	    char ub[128];
+	    std::snprintf (ub, sizeof (ub),
+	                   "  notice: vol %d has %ld unverified owner sector(s) (header volume skipped)",
+	                   static_cast<int> (v.volId ()), uvCount);
+	    lines.emplace_back (ub);
+	  }
       }
     lines.emplace_back ("");
     lines.emplace_back ("=== Integrity Findings ===");
@@ -2835,7 +2866,16 @@ namespace cub_volmap
 	t3.c_cc[VMIN] = 0;
 	t3.c_cc[VTIME] = 1;
 	tcsetattr (0, TCSANOW, &t3);
-	const bool got2 = (read (0, &k2, 1) == 1 && read (0, &k3, 1) == 1);
+	auto readByteRetry = [] (unsigned char &dst) -> bool {
+	  ssize_t r2 = 0;
+	  do
+	    {
+	      r2 = read (0, &dst, 1);
+	    }
+	  while (r2 < 0 && errno == EINTR);
+	  return r2 == 1;
+	};
+	const bool got2 = (readByteRetry (k2) && readByteRetry (k3));
 	tcsetattr (0, TCSANOW, &term.rawMode ());
 	if (!got2)
 	  {

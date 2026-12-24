@@ -28,12 +28,49 @@ namespace cub_volmap
   {
     /* Only POSIX async-signal-safe hooks live at file scope. */
     struct termios gSavedTerm;
+    struct termios gRawTerm;
     volatile sig_atomic_t gSavedTermOk = 0;
     volatile sig_atomic_t gResized = 0;
+
+    const char kEnterModes[] = "\033]11;#101010\007\033[2J\033[?25l\033[?7l\033[?1000h\033[?1006h";
+    const char kLeaveModes[] = "\033[?2026l\033]111\007\033[?1006l\033[?1000l\033[?7h\033[?25h";
 
     void onWinch (int)
     {
       gResized = 1;
+    }
+
+    void onTstp (int)
+    {
+      if (gSavedTermOk)
+	{
+	  (void) write (1, kLeaveModes, sizeof (kLeaveModes) - 1);
+	  (void) tcsetattr (0, TCSANOW, &gSavedTerm);
+	}
+      struct sigaction sa{};
+      sa.sa_handler = SIG_DFL;
+      sigemptyset (&sa.sa_mask);
+      (void) sigaction (SIGTSTP, &sa, nullptr);
+      sigset_t unblk;
+      sigemptyset (&unblk);
+      sigaddset (&unblk, SIGTSTP);
+      (void) sigprocmask (SIG_UNBLOCK, &unblk, nullptr);
+      (void) raise (SIGTSTP);
+    }
+
+    void onCont (int)
+    {
+      if (gSavedTermOk)
+	{
+	  (void) tcsetattr (0, TCSANOW, &gRawTerm);
+	  (void) write (1, kEnterModes, sizeof (kEnterModes) - 1);
+	  struct sigaction sa{};
+	  sa.sa_handler = onTstp;
+	  sigemptyset (&sa.sa_mask);
+	  sa.sa_flags = 0;
+	  (void) sigaction (SIGTSTP, &sa, nullptr);
+	  gResized = 1;
+	}
     }
 
     void onFatalSignal (int sig)
@@ -88,7 +125,17 @@ namespace cub_volmap
     termRaw_.c_lflag &= ~(ICANON | ECHO);
     termRaw_.c_cc[VMIN] = 1;
     termRaw_.c_cc[VTIME] = 0;
+    gRawTerm = termRaw_;
     tcsetattr (0, TCSANOW, &termRaw_);
+    {
+      struct sigaction sa{};
+      sigemptyset (&sa.sa_mask);
+      sa.sa_flags = 0;
+      sa.sa_handler = onTstp;
+      (void) sigaction (SIGTSTP, &sa, nullptr);
+      sa.sa_handler = onCont;
+      (void) sigaction (SIGCONT, &sa, nullptr);
+    }
 
     int cols = 80, rows = 40;
     getWindowSize (cols, rows);
@@ -120,6 +167,8 @@ namespace cub_volmap
     (void) std::signal (SIGHUP, SIG_DFL);
     (void) std::signal (SIGABRT, SIG_DFL);
     (void) std::signal (SIGWINCH, SIG_DFL);
+    (void) std::signal (SIGTSTP, SIG_DFL);
+    (void) std::signal (SIGCONT, SIG_DFL);
     active_ = false;
   }
 

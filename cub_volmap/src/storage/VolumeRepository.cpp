@@ -479,7 +479,14 @@ namespace cub_volmap
 	layout_ = VolumeLayoutDetector::probeVolume (startPath);
 	activeLogPath_ = (baseDir_ == "/") ? ("/" + dbName_ + "_lgat") : (baseDir_ + "/" + dbName_ + "_lgat");
 	logInfo_ = DatabaseConfig::readActiveLogHeaderFromPath (activeLogPath_);
-	versionMatch_ = VolumeLayoutDetector::resolveVersion (logInfo_.release);
+	if (logInfo_.verified || layout_ == VolumeLayout::Unknown)
+	  {
+	    versionMatch_ = VolumeLayoutDetector::resolveVersion (logInfo_.release);
+	  }
+	else
+	  {
+	    versionMatch_ = VersionMatch{};
+	  }
 	const bool unsupportedFromLog = (versionMatch_.relation != VersionRelation::Unknown && !versionMatch_.supported);
 
 	if (unsupportedFromLog)
@@ -523,59 +530,10 @@ namespace cub_volmap
 			  " slot-level output would be 8 bytes off on a 10.1 volume\n");
 	  }
 
-	if (!singleVolumeMode)
+	if (!singleVolumeMode && !vols_.empty ())
 	  {
-	    const bool relocated = isVolumeRelocated (vols_.front ()->path (), vols_.front ()->volFullname ());
-	    std::vector<INT16> seenVols;
-	    seenVols.push_back (vols_.back ()->volId ());
-	    while (vols_.back ()->nextVolId () >= 0 && seenVols.size () < static_cast<size_t> (kMaxChainHops))
-	      {
-		const INT16 nextId = vols_.back ()->nextVolId ();
-		const std::string storedNext = vols_.back ()->nextVolFullname ();
-		if (std::find (seenVols.begin (), seenVols.end (), nextId) != seenVols.end ())
-		  {
-		    break;
-		  }
-		if (storedNext.empty ())
-		  {
-		    chainNotes_.push_back ("chain broken at vol " + std::to_string (nextId) + ": (empty header path)");
-		    skipped_.push_back (SkippedVolume{"(empty header path)", static_cast<int> (nextId),
-						      SkipCause::Unreadable,
-						      "chain broken: empty next volume path in header", false, {}});
-		    break;
-		  }
-		std::string nextPath;
-		bool usedFb = false;
-		if (!resolveChainTarget (storedNext, baseDir_, relocated, nextPath, usedFb))
-		  {
-		    chainNotes_.push_back ("chain broken at vol " + std::to_string (nextId) + ": " + storedNext);
-		    skipped_.push_back (SkippedVolume{storedNext, static_cast<int> (nextId), SkipCause::Unreadable,
-						      "chain broken: volume file not found", false, {}});
-		    break;
-		  }
-		if (usedFb)
-		  {
-		    chainNotes_.push_back ("chain: vol " + std::to_string (nextId) + " using basename fallback "
-					   + nextPath + " (header: " + storedNext + ")");
-		  }
-		OpenError nerr;
-		if (!openVolume (nextPath, nerr, false, true, nextId))
-		  {
-		    chainNotes_.push_back ("chain broken at vol " + std::to_string (nextId) + ": " + nextPath
-					   + (nerr.message.empty () ? "" : (" (" + nerr.message + ")")));
-		    skipped_.push_back (SkippedVolume{nextPath, static_cast<int> (nextId), nerr.cause,
-						      nerr.message.empty () ? "cannot open chained volume"
-									    : nerr.message,
-						      false, {}});
-		    break;
-		  }
-		seenVols.push_back (nextId);
-	      }
-	    if (vols_.back ()->nextVolId () >= 0 && seenVols.size () >= static_cast<size_t> (kMaxChainHops)
-		&& std::find (seenVols.begin (), seenVols.end (), vols_.back ()->nextVolId ()) == seenVols.end ())
-	      {
-		chainNotes_.push_back ("chain truncated at " + std::to_string (kMaxChainHops) + " volumes");
-	      }
+	    bool chainChanged = false;
+	    walkNoVinfChain (vols_.back ().get (), nullptr, false, chainChanged);
 	  }
 
 	(void) scanTempVolumes (opts.volFilter, false);
@@ -622,7 +580,14 @@ namespace cub_volmap
       }
 
     logInfo_ = DatabaseConfig::readActiveLogHeader (vinfPath_);
-    versionMatch_ = VolumeLayoutDetector::resolveVersion (logInfo_.release);
+    if (logInfo_.verified || layout_ == VolumeLayout::Unknown)
+      {
+	versionMatch_ = VolumeLayoutDetector::resolveVersion (logInfo_.release);
+      }
+    else
+      {
+	versionMatch_ = VersionMatch{};
+      }
     const bool unsupportedFromLog = (versionMatch_.relation != VersionRelation::Unknown && !versionMatch_.supported);
 
     if (unsupportedFromLog)
@@ -842,40 +807,182 @@ namespace cub_volmap
     return changed;
   }
 
+  void VolumeRepository::eraseNonTempSkip (int volid)
+  {
+    skipped_.erase (std::remove_if (skipped_.begin (), skipped_.end (),
+				    [volid] (const SkippedVolume &sk) {
+				      return !sk.fromTempScan && sk.listedVolId == volid;
+				    }),
+		    skipped_.end ());
+  }
+
+  void VolumeRepository::recordNonTempSkip (const SkippedVolume &sk)
+  {
+    for (auto &existing : skipped_)
+      {
+	if (!existing.fromTempScan && existing.listedVolId == sk.listedVolId)
+	  {
+	    existing = sk;
+	    return;
+	  }
+      }
+    skipped_.push_back (sk);
+  }
+
+  void VolumeRepository::eraseChainNotesForVol (int volid)
+  {
+    const std::string brokenPrefix = "chain broken at vol " + std::to_string (volid) + ":";
+    chainNotes_.erase (std::remove_if (chainNotes_.begin (), chainNotes_.end (),
+				       [&brokenPrefix] (const std::string &note) {
+					 return note.compare (0, brokenPrefix.size (), brokenPrefix) == 0;
+				       }),
+		       chainNotes_.end ());
+  }
+
+  void VolumeRepository::appendChainNoteUnique (const std::string &note)
+  {
+    if (std::find (chainNotes_.begin (), chainNotes_.end (), note) == chainNotes_.end ())
+      {
+	chainNotes_.push_back (note);
+      }
+  }
+
+  void VolumeRepository::walkNoVinfChain (Volume *lastPerm, const VolIdFilter *filter, bool quiet, bool &changedOut)
+  {
+    if (lastPerm == nullptr || vols_.empty ())
+      {
+	return;
+      }
+    const bool relocated = isVolumeRelocated (vols_.front ()->path (), vols_.front ()->volFullname ());
+    VolumeChainHeader cur;
+    std::vector<char> p0 (static_cast<size_t> (std::max<int> (4096, lastPerm->ioPageSize ())));
+    if (!lastPerm->readIoPage (0, p0.data ()) || !VolumeLayoutDetector::parseChainHeader (p0.data (), p0.size (), cur))
+      {
+	return;
+      }
+
+    std::vector<INT16> seen;
+    for (const auto &v : vols_)
+      {
+	seen.push_back (v->volId ());
+      }
+    int hops = 0;
+    while (cur.valid && cur.nextVolId >= 0 && seen.size () < static_cast<size_t> (kMaxChainHops)
+	   && hops < kMaxChainHops)
+      {
+	hops++;
+	const INT16 nextId = cur.nextVolId;
+	const std::string storedNext = cur.nextVolFullname;
+	if (std::find (seen.begin (), seen.end (), nextId) != seen.end ())
+	  {
+	    break;
+	  }
+	seen.push_back (nextId);
+	if (findByVolId (nextId) != nullptr)
+	  {
+	    break;
+	  }
+	if (storedNext.empty ())
+	  {
+	    appendChainNoteUnique ("chain broken at vol " + std::to_string (nextId) + ": (empty header path)");
+	    recordNonTempSkip (SkippedVolume{"(empty header path)", static_cast<int> (nextId), SkipCause::Unreadable,
+					     "chain broken: empty next volume path in header", false, {}});
+	    break;
+	  }
+	std::string nextPath;
+	bool usedFb = false;
+	if (!resolveChainTarget (storedNext, baseDir_, relocated, nextPath, usedFb))
+	  {
+	    appendChainNoteUnique ("chain broken at vol " + std::to_string (nextId) + ": " + storedNext);
+	    recordNonTempSkip (SkippedVolume{storedNext, static_cast<int> (nextId), SkipCause::Unreadable,
+					     "chain broken: volume file not found", false, {}});
+	    break;
+	  }
+	if (usedFb)
+	  {
+	    appendChainNoteUnique ("chain: vol " + std::to_string (nextId) + " using basename fallback " + nextPath
+				   + " (header: " + storedNext + ")");
+	  }
+	if (filter != nullptr && filter->isEnabled () && !filter->isSelected (nextId))
+	  {
+	    if (!VolumeLayoutDetector::readChainHeaderFromFile (nextPath, cur))
+	      {
+		break;
+	      }
+	    continue;
+	  }
+	OpenError nerr;
+	if (!openVolume (nextPath, nerr, quiet, true, nextId))
+	  {
+	    const std::string msg = nerr.message.empty () ? "cannot open chained volume" : nerr.message;
+	    appendChainNoteUnique ("chain broken at vol " + std::to_string (nextId) + ": " + nextPath
+				   + (nerr.message.empty () ? "" : (" (" + nerr.message + ")")));
+	    recordNonTempSkip (SkippedVolume{nextPath, static_cast<int> (nextId), nerr.cause, msg, false, {}});
+	    break;
+	  }
+	eraseNonTempSkip (static_cast<int> (nextId));
+	eraseChainNotesForVol (static_cast<int> (nextId));
+	changedOut = true;
+	const Volume &opened = *vols_.back ();
+	cur = VolumeChainHeader{};
+	cur.valid = true;
+	cur.volid = opened.volId ();
+	cur.nextVolId = opened.nextVolId ();
+	cur.volFullname = opened.volFullname ();
+	cur.nextVolFullname = opened.nextVolFullname ();
+      }
+    if (cur.valid && cur.nextVolId >= 0 && seen.size () >= static_cast<size_t> (kMaxChainHops)
+	&& std::find (seen.begin (), seen.end (), cur.nextVolId) == seen.end ())
+      {
+	appendChainNoteUnique ("chain truncated at " + std::to_string (kMaxChainHops) + " volumes");
+      }
+  }
+
   bool VolumeRepository::rescanLiveVolumes (const VolIdFilter &filter, bool quiet, bool &permInodeChangedOut)
   {
     permInodeChangedOut = false;
     bool changed = false;
-    auto eraseRecoveredSkip = [this] (int volid) {
-      skipped_.erase (std::remove_if (skipped_.begin (), skipped_.end (),
-				      [volid] (const SkippedVolume &sk) {
-					return !sk.fromTempScan && sk.listedVolId == volid;
-				      }),
-		      skipped_.end ());
-    };
 
     if (!vinfPath_.empty ())
       {
 	std::vector<VinfEntry> entries;
 	if (DatabaseConfig::readVinfEntries (vinfPath_, entries, quiet))
 	  {
+	    std::vector<int> listedIds;
+	    listedIds.reserve (entries.size ());
 	    for (const auto &e : entries)
 	      {
 		if (e.volid < 0 || (filter.isEnabled () && !filter.isSelected (e.volid)))
 		  {
 		    continue;
 		  }
+		listedIds.push_back (e.volid);
 		if (findByVolId (static_cast<INT16> (e.volid)) != nullptr)
 		  {
+		    eraseNonTempSkip (e.volid);
 		    continue;
 		  }
 		OpenError err;
 		if (openVolume (e.path, err, quiet, true, e.volid))
 		  {
-		    eraseRecoveredSkip (e.volid);
+		    eraseNonTempSkip (e.volid);
 		    changed = true;
 		  }
+		else
+		  {
+		    recordNonTempSkip (SkippedVolume{e.path, e.volid, err.cause, err.message, false, ""});
+		  }
 	      }
+	    skipped_.erase (std::remove_if (skipped_.begin (), skipped_.end (),
+					    [&listedIds] (const SkippedVolume &sk) {
+					      if (sk.fromTempScan)
+						{
+						  return false;
+						}
+					      return std::find (listedIds.begin (), listedIds.end (), sk.listedVolId)
+						     == listedIds.end ();
+					    }),
+			    skipped_.end ());
 	  }
 	for (const auto &v : vols_)
 	  {
@@ -909,61 +1016,7 @@ namespace cub_volmap
 	  }
 	if (lastPerm != nullptr && !singleVolumeMode_)
 	  {
-	    const bool relocated = !vols_.empty () && isVolumeRelocated (vols_.front ()->path (), vols_.front ()->volFullname ());
-	    VolumeChainHeader cur;
-	    std::vector<char> p0 (static_cast<size_t> (std::max<int> (4096, lastPerm->ioPageSize ())));
-	    if (lastPerm->readIoPage (0, p0.data ())
-		&& VolumeLayoutDetector::parseChainHeader (p0.data (), p0.size (), cur))
-	      {
-		std::vector<INT16> seen;
-		for (const auto &v : vols_)
-		  {
-		    seen.push_back (v->volId ());
-		  }
-		for (int hops = 0; hops < kMaxChainHops && cur.valid && cur.nextVolId >= 0
-				   && !cur.nextVolFullname.empty ();
-		     hops++)
-		  {
-		    const INT16 nextId = cur.nextVolId;
-		    if (std::find (seen.begin (), seen.end (), nextId) != seen.end ())
-		      {
-			break;
-		      }
-		    seen.push_back (nextId);
-		    if (findByVolId (nextId) != nullptr)
-		      {
-			break;
-		      }
-		    std::string nextPath;
-		    bool usedFb = false;
-		    if (!resolveChainTarget (cur.nextVolFullname, baseDir_, relocated, nextPath, usedFb))
-		      {
-			break;
-		      }
-		    if (filter.isEnabled () && !filter.isSelected (nextId))
-		      {
-			if (!VolumeLayoutDetector::readChainHeaderFromFile (nextPath, cur))
-			  {
-			    break;
-			  }
-			continue;
-		      }
-		    OpenError err;
-		    if (!openVolume (nextPath, err, quiet, true, nextId))
-		      {
-			break;
-		      }
-		    eraseRecoveredSkip (static_cast<int> (nextId));
-		    changed = true;
-		    const Volume &opened = *vols_.back ();
-		    cur = VolumeChainHeader{};
-		    cur.valid = true;
-		    cur.volid = opened.volId ();
-		    cur.nextVolId = opened.nextVolId ();
-		    cur.volFullname = opened.volFullname ();
-		    cur.nextVolFullname = opened.nextVolFullname ();
-		  }
-	      }
+	    walkNoVinfChain (lastPerm, &filter, quiet, changed);
 	  }
       }
 

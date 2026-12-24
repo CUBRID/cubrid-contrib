@@ -44,13 +44,14 @@ namespace cub_volmap
       double queueDepth () const noexcept { return queue_; }
       double mbPerSec () const noexcept { return mbS_; }
       bool isBusy () const noexcept { return busy_.load (std::memory_order_relaxed); }
-      bool hasServerIo () const noexcept { return srvOk_ == 1 && hasDelta_; }
+      bool hasServerIo () const noexcept { return srvOk_ == 1 && srvHasDelta_; }
       double serverMbPerSec () const noexcept { return srvMbS_; }
 
     private:
+      void clearMetrics () noexcept;
       static bool readDiskstatsRow (int majorN, int minorN, std::string &nameOut, unsigned long long &rdSect,
 				    unsigned long long &wrSect, unsigned long long &ioTicks,
-				    unsigned long long &inQueue);
+				    unsigned long long &inQueue, int &errOut);
 
       int state_ = 0;
       int majorN_ = 0;
@@ -69,6 +70,7 @@ namespace cub_volmap
 
       int srvOk_ = -1;
       bool hasDelta_ = false;
+      bool srvHasDelta_ = false;
       pid_t srvPid_ = 0;
       unsigned long long srvRd_ = 0;
       unsigned long long srvWr_ = 0;

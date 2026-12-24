@@ -133,7 +133,7 @@ namespace cub_volmap
       WorkerATask selectWorkerATaskLocked (WorkerAContext &ctx);
       WorkerATask acquireNextWorkerATask (WorkerAContext &ctx);
       void releaseWorkerABusy () noexcept;
-      void runPendingCommit (WorkerAContext &ctx);
+      void runPendingCommit (WorkerAContext &ctx, unsigned curListGen);
       void runRefreshTask (WorkerAContext &ctx, unsigned curListGen);
       void runResidencyTask (int residVi);
       bool ensureProgShadow (WorkerAContext &ctx, unsigned curListGen);

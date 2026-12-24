@@ -563,7 +563,7 @@ namespace cub_volmap
 
   int DrilldownOverlay::drawInfoBox (int x0, int y, int w, const std::string &info, int scrRows, bool asciiFrame)
   {
-    if (info.empty () || y + 4 > scrRows - 4)
+    if (info.empty () || w < 8 || y + 3 > scrRows - 3)
       {
 	return y;
       }
@@ -594,17 +594,23 @@ namespace cub_volmap
 	line[seg] = '\0';
 	int take = DisplayWidth::clip (line, w - 4);
 	line[take] = '\0';
-	p2 += take;
-	if (nl != nullptr && p2 == nl)
+	const char *nextP = p2 + take;
+	if (nl != nullptr && nextP == nl)
 	  {
-	    p2++;
+	    nextP++;
 	  }
-	if (r2 == infRows - 1 && *p2 != '\0' && take < static_cast<int> (sizeof (line)) - 2)
+	if (r2 == infRows - 1 && *nextP != '\0' && w >= 6)
 	  {
-	    line[take++] = ' ';
-	    line[take++] = '+';
+	    take = DisplayWidth::clip (line, w - 6);
 	    line[take] = '\0';
+	    if (take < static_cast<int> (sizeof (line)) - 3)
+	      {
+		line[take++] = ' ';
+		line[take++] = '+';
+		line[take] = '\0';
+	      }
 	  }
+	p2 = nextP;
 	BoxChrome::drawRow (x0, y, w, line, asciiFrame);
       }
     BoxChrome::drawBoxBottom (x0, y, w, asciiFrame);

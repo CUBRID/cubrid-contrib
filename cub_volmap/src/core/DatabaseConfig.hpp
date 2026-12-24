@@ -33,6 +33,7 @@ namespace cub_volmap
     std::string release;
     int shutdownState = -1; // 1 clean, 0 not_clean, -1 unknown
     bool found = false;
+    bool verified = false; // true when iop/logp/shutdown fields after release validated
 
     const char *shutdownName () const noexcept;
   };
@@ -60,6 +61,8 @@ namespace cub_volmap
 				   bool quiet = false);
       static bool findPathInVinf (const std::string &vinfPath, int wantVolId, std::string &pathOut);
       static bool readTempVolumePath (const std::string &dbName, std::string &pathOut);
+      static bool readTdeKeysFilePath (const std::string &dbName, std::string &pathOut);
+      static bool readHaCopyLogBase (const std::string &dbName, std::string &pathOut);
       static LogHeaderInfo readActiveLogHeaderFromPath (const std::string &lgatPath);
       static LogHeaderInfo readActiveLogHeader (const std::string &vinfPath);
   };

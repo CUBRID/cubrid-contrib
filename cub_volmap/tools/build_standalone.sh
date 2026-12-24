@@ -29,19 +29,36 @@ EXTRA_CXXFLAGS=${EXTRA_CXXFLAGS:-}
 EXTRA_LDFLAGS=${EXTRA_LDFLAGS:-}
 VOLMAP_VERSION=${VOLMAP_VERSION:-0.7}
 
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+INC_Q=""
+add_inc() {
+  if [ -n "$INC_Q" ]; then
+    INC_Q="$INC_Q $(sh_quote "-I$1")"
+  else
+    INC_Q=$(sh_quote "-I$1")
+  fi
+}
+
 if [ -n "${SRC:-}" ]; then
   [ -d "$SRC" ] || { echo "build_standalone: SRC directory not found: $SRC" >&2; exit 1; }
   BUILD=${BUILD:-$SRC/build_release}
-  GEN_INC="-I$BUILD"
+  add_inc "$ROOT/src"
+  for sub in executables storage base compat transaction object parser query connection \
+             communication thread monitor session xasl api sp method; do
+    add_inc "$SRC/src/$sub"
+  done
   if [ ! -f "$BUILD/config.h" ]; then
     echo "build_standalone: $BUILD/config.h not found - falling back to vendored gen/ and stub/ headers" >&2
-    GEN_INC="-I$HDR_DIR/gen -I$HDR_DIR/stub"
+    add_inc "$HDR_DIR/gen"
+    add_inc "$HDR_DIR/stub"
+  else
+    add_inc "$BUILD"
   fi
-  INC="-I$ROOT/src -I$SRC/src/executables -I$SRC/src/storage -I$SRC/src/base -I$SRC/src/compat \
- -I$SRC/src/transaction -I$SRC/src/object -I$SRC/src/parser -I$SRC/src/query \
- -I$SRC/src/connection -I$SRC/src/communication -I$SRC/src/thread -I$SRC/src/monitor \
- -I$SRC/src/session -I$SRC/src/xasl -I$SRC/src/api -I$SRC/src/sp -I$SRC/src/method \
- $GEN_INC -I$SRC/include -I$SRC/3rdparty/rapidjson/include"
+  add_inc "$SRC/include"
+  add_inc "$SRC/3rdparty/rapidjson/include"
 
   HDR_REF="unknown"
   if git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -59,9 +76,13 @@ if [ -n "${SRC:-}" ]; then
   HDR_EXT_DEF="-DVOLMAP_HEADER_EXTERNAL"
 else
   [ -f "$HDR_DIR/HEADER_SOURCE.txt" ] || { echo "build_standalone: missing $HDR_DIR/HEADER_SOURCE.txt" >&2; exit 1; }
-  INC="-I$ROOT/src -I$HDR_DIR/gen -I$HDR_DIR/stub -I$HDR_DIR/include \
- -I$HDR_DIR/src/base -I$HDR_DIR/src/compat -I$HDR_DIR/src/storage \
- -I$HDR_DIR/src/thread -I$HDR_DIR/src/transaction"
+  add_inc "$ROOT/src"
+  add_inc "$HDR_DIR/gen"
+  add_inc "$HDR_DIR/stub"
+  add_inc "$HDR_DIR/include"
+  for sub in base compat storage thread transaction; do
+    add_inc "$HDR_DIR/src/$sub"
+  done
 
   HDR_SHA=$(awk -F= '/^COMMIT_SHA=/{print $2; exit}' "$HDR_DIR/HEADER_SOURCE.txt")
   HDR_REF=$(printf '%s' "$HDR_SHA" | cut -c1-12)
@@ -71,37 +92,70 @@ else
   HDR_EXT_DEF=""
 fi
 
+CXXFLAGS_Q=""
+add_flag() {
+  if [ -n "$CXXFLAGS_Q" ]; then
+    CXXFLAGS_Q="$CXXFLAGS_Q $(sh_quote "$1")"
+  else
+    CXXFLAGS_Q=$(sh_quote "$1")
+  fi
+}
+
+for fl in -std=gnu++17 -O2 -march=x86-64 -mtune=generic -Wall -Wextra -DNDEBUG -DVOLMAP_STANDALONE -pthread \
+          "-DVOLMAP_VERSION=\"$VOLMAP_VERSION\"" \
+          "-DVOLMAP_HEADER_REF=\"$HDR_REF\"" \
+          "-DVOLMAP_HEADER_VERSION=\"$HDR_VER\""; do
+  add_flag "$fl"
+done
+if [ -n "$HDR_EXT_DEF" ]; then
+  add_flag "$HDR_EXT_DEF"
+fi
+if [ -n "$EXTRA_CXXFLAGS" ]; then
+  # Intentional word split for caller-supplied EXTRA_CXXFLAGS.
+  # shellcheck disable=SC2086
+  for fl in $EXTRA_CXXFLAGS; do
+    add_flag "$fl"
+  done
+fi
+
+if [ "${1:-}" = "--print-env" ]; then
+  printf 'VOLMAP_CXX=%s\n' "$(sh_quote "$CXX")"
+  printf 'VOLMAP_CXXFLAGS_Q=%s\n' "$(sh_quote "$CXXFLAGS_Q")"
+  printf 'VOLMAP_INC_Q=%s\n' "$(sh_quote "$INC_Q")"
+  exit 0
+fi
+
 SRCS="
-$ROOT/src/core/Options.cpp
-$ROOT/src/core/FormatUtil.cpp
-$ROOT/src/core/DatabaseConfig.cpp
-$ROOT/src/storage/VolumeLayout.cpp
-$ROOT/src/storage/FdCache.cpp
-$ROOT/src/storage/Volume.cpp
-$ROOT/src/storage/FileEntry.cpp
-$ROOT/src/storage/FileRegistry.cpp
-$ROOT/src/storage/VolumeRepository.cpp
-$ROOT/src/storage/BufferPoolSnapshot.cpp
-$ROOT/src/storage/FileDiscovery.cpp
-$ROOT/src/storage/DeepScanner.cpp
-$ROOT/src/storage/RecordInspector.cpp
-$ROOT/src/monitor/ProcessMonitor.cpp
-$ROOT/src/monitor/DiskIoMonitor.cpp
-$ROOT/src/analysis/FragmentationAnalyzer.cpp
-$ROOT/src/analysis/DiagnosticsEngine.cpp
-$ROOT/src/render/CellModel.cpp
-$ROOT/src/render/BatchReporter.cpp
-$ROOT/src/render/JsonReporter.cpp
-$ROOT/src/tui/TerminalGuard.cpp
-$ROOT/src/tui/GridWindow.cpp
-$ROOT/src/tui/PreviewPanel.cpp
-$ROOT/src/tui/DrilldownOverlay.cpp
-$ROOT/src/tui/FileListOverlay.cpp
-$ROOT/src/tui/HelpPager.cpp
-$ROOT/src/tui/WorkerPool.cpp
-$ROOT/src/tui/InteractiveViewer.cpp
-$ROOT/src/app/VolmapApp.cpp
-$ROOT/src/app/main.cpp
+src/core/Options.cpp
+src/core/FormatUtil.cpp
+src/core/DatabaseConfig.cpp
+src/storage/VolumeLayout.cpp
+src/storage/FdCache.cpp
+src/storage/Volume.cpp
+src/storage/FileEntry.cpp
+src/storage/FileRegistry.cpp
+src/storage/VolumeRepository.cpp
+src/storage/BufferPoolSnapshot.cpp
+src/storage/FileDiscovery.cpp
+src/storage/DeepScanner.cpp
+src/storage/RecordInspector.cpp
+src/monitor/ProcessMonitor.cpp
+src/monitor/DiskIoMonitor.cpp
+src/analysis/FragmentationAnalyzer.cpp
+src/analysis/DiagnosticsEngine.cpp
+src/render/CellModel.cpp
+src/render/BatchReporter.cpp
+src/render/JsonReporter.cpp
+src/tui/TerminalGuard.cpp
+src/tui/GridWindow.cpp
+src/tui/PreviewPanel.cpp
+src/tui/DrilldownOverlay.cpp
+src/tui/FileListOverlay.cpp
+src/tui/HelpPager.cpp
+src/tui/WorkerPool.cpp
+src/tui/InteractiveViewer.cpp
+src/app/VolmapApp.cpp
+src/app/main.cpp
 "
 
 LOG=$(mktemp "${TMPDIR:-/tmp}/volmap-build.XXXXXX")
@@ -109,8 +163,7 @@ OBJDIR=$(mktemp -d "${TMPDIR:-/tmp}/volmap-obj.XXXXXX")
 trap 'rm -rf "$LOG" "$OBJDIR"' EXIT
 rm -f "$OUT"
 
-VERSION_DEFS="-DVOLMAP_VERSION=\"$VOLMAP_VERSION\" -DVOLMAP_HEADER_REF=\"$HDR_REF\" -DVOLMAP_HEADER_VERSION=\"$HDR_VER\" $HDR_EXT_DEF"
-CXXFLAGS="-std=gnu++17 -O2 -march=x86-64 -mtune=generic -Wall -Wextra -DNDEBUG -DVOLMAP_STANDALONE -pthread $VERSION_DEFS $EXTRA_CXXFLAGS"
+cd "$ROOT"
 
 # Compile each translation unit in parallel when possible.
 OBJS=""
@@ -119,10 +172,12 @@ FAIL=0
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 RUNNING=0
 for f in $SRCS; do
-  obj="$OBJDIR/$(basename "$f" .cpp).o"
-  OBJS="$OBJS $obj"
+  oname="$(basename "$f" .cpp).o"
+  OBJS="$OBJS $oname"
+  obj="$OBJDIR/$oname"
   (
-    "$CXX" $CXXFLAGS $INC -c "$f" -o "$obj" >"$obj.log" 2>&1
+    eval "set -- $CXXFLAGS_Q $INC_Q"
+    "$CXX" "$@" -c "$f" -o "$obj" >"$obj.log" 2>&1
   ) &
   PIDS="$PIDS $!"
   RUNNING=$((RUNNING + 1))
@@ -149,7 +204,20 @@ if [ "$FAIL" -ne 0 ]; then
   exit 1
 fi
 
-if "$CXX" -pthread $OBJS -static-libstdc++ -static-libgcc -static $EXTRA_LDFLAGS -o "$OUT" >>"$LOG" 2>&1; then
+set -- -pthread
+for oname in $OBJS; do
+  set -- "$@" "$OBJDIR/$oname"
+done
+LDFLAGS_Q=""
+if [ -n "$EXTRA_LDFLAGS" ]; then
+  # Intentional word split for caller-supplied EXTRA_LDFLAGS.
+  # shellcheck disable=SC2086
+  for fl in $EXTRA_LDFLAGS; do
+    LDFLAGS_Q="$LDFLAGS_Q $(sh_quote "$fl")"
+  done
+fi
+
+if (eval "set -- \"\$@\" -static-libstdc++ -static-libgcc -static $LDFLAGS_Q -o \"\$OUT\""; "$CXX" "$@") >>"$LOG" 2>&1; then
   :
 else
   case "$CXX" in
@@ -161,7 +229,7 @@ else
   esac
   echo "full-static unavailable - building with static libstdc++/libgcc (glibc dynamic)"
   rm -f "$OUT"
-  if ! "$CXX" -pthread $OBJS -static-libstdc++ -static-libgcc $EXTRA_LDFLAGS -o "$OUT" >>"$LOG" 2>&1; then
+  if ! (eval "set -- \"\$@\" -static-libstdc++ -static-libgcc $LDFLAGS_Q -o \"\$OUT\""; "$CXX" "$@") >>"$LOG" 2>&1; then
     cat "$LOG" >&2
     echo "build failed: $OUT" >&2
     exit 1

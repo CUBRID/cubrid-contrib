@@ -100,6 +100,7 @@ if [ -n "${SRC:-}" ]; then
     echo "update-headers: SRC is not a git repository: $SRC" >&2
     exit 1
   fi
+  # shellcheck disable=SC2086
   DIRTY=$(git -C "$SRC" status --porcelain -- VERSION $HEADERS)
   if [ -n "$DIRTY" ]; then
     if [ "$MODE" = "update" ]; then
@@ -132,10 +133,9 @@ else
       COMMIT_SHA="$WANT_REF"
       ;;
     *)
-      LS_OUT=$(git ls-remote "$GIT_URL" "refs/heads/$WANT_REF" "refs/tags/$WANT_REF" 2>/dev/null || true)
+      LS_OUT=$(git ls-remote "$GIT_URL" "refs/heads/$WANT_REF" "refs/tags/$WANT_REF" "refs/tags/$WANT_REF^{}" 2>/dev/null || true)
       COMMIT_SHA=$(printf '%s\n' "$LS_OUT" | awk 'NR==1 { print $1 }')
       if [ -z "$COMMIT_SHA" ]; then
-        # Try peeled tag if annotated tag matched or raw ref lookup failed.
         LS_OUT=$(git ls-remote "$GIT_URL" "$WANT_REF^{}" "$WANT_REF" 2>/dev/null || true)
         COMMIT_SHA=$(printf '%s\n' "$LS_OUT" | awk 'NR==1 { print $1 }')
       fi
@@ -207,8 +207,8 @@ if [ "$MODE" = "check" ]; then
         for s in $STRUCT_SOURCES; do
           mkdir -p "$TMP/old_struct/$(dirname "$s")" "$TMP/new_struct/$(dirname "$s")"
           has_old=0; has_new=0
-          curl -fsSL "$RAW_REPO/$OLD_SHA/$s" -o "$TMP/old_struct/$s" 2>/dev/null && has_old=1 || true
-          curl -fsSL "$RAW_REPO/$COMMIT_SHA/$s" -o "$TMP/new_struct/$s" 2>/dev/null && has_new=1 || true
+          if curl -fsSL "$RAW_REPO/$OLD_SHA/$s" -o "$TMP/old_struct/$s" 2>/dev/null; then has_old=1; fi
+          if curl -fsSL "$RAW_REPO/$COMMIT_SHA/$s" -o "$TMP/new_struct/$s" 2>/dev/null; then has_new=1; fi
           if [ "$has_old" -eq 1 ] && [ "$has_new" -eq 1 ]; then
             if ! cmp -s "$TMP/old_struct/$s" "$TMP/new_struct/$s"; then
               echo "STRUCT SOURCE CHANGED (review src/ondisk/storage_ondisk_layout.hpp): $s"

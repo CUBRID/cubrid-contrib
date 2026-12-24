@@ -18,9 +18,12 @@
 #include "monitor/DiskIoMonitor.hpp"
 #include "ondisk/CubridHeaders.hpp"
 
+#include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -144,18 +147,49 @@ namespace cub_volmap
 	const size_t raOsPages = readAheadOsPages (vol.path ().c_str ());
 
 	std::vector<unsigned char> prevec;
-	{
-	  MmapGuard mg{mmap (nullptr, maplen, PROT_READ, MAP_SHARED, vol.fd (), 0), maplen};
-	  if (mg.ptr != MAP_FAILED)
-	    {
-	      prevec.resize (preOsPages);
-	      if (mincore (mg.ptr, maplen, prevec.data ()) != 0)
-		{
-		  prevec.clear ();
-		}
-	    }
-	}
+	int snapErr = 0;
+	if (maplen > 0)
+	  {
+	    const int mapFd = vol.fd ();
+	    if (mapFd < 0)
+	      {
+		snapErr = errno ? errno : EIO;
+	      }
+	    else
+	      {
+		MmapGuard mg{mmap (nullptr, maplen, PROT_READ, MAP_SHARED, mapFd, 0), maplen};
+		if (mg.ptr == MAP_FAILED)
+		  {
+		    snapErr = errno ? errno : EIO;
+		  }
+		else
+		  {
+		    try
+		      {
+			prevec.resize (preOsPages);
+		      }
+		    catch (const std::bad_alloc &)
+		      {
+			snapErr = ENOMEM;
+			prevec.clear ();
+		      }
+		    if (snapErr == 0 && mincore (mg.ptr, maplen, prevec.data ()) != 0)
+		      {
+			snapErr = errno ? errno : EIO;
+			prevec.clear ();
+		      }
+		  }
+	      }
+	  }
 	const unsigned char *prePtr = prevec.empty () ? nullptr : prevec.data ();
+	if (maplen > 0 && prePtr == nullptr)
+	  {
+	    std::fprintf (stderr,
+			  "volmap: --deep: %s: cannot snapshot OS page cache (%s) - skipping volume to avoid polluting"
+			  " page cache\n",
+			  vol.path ().c_str (), std::strerror (snapErr ? snapErr : EIO));
+	    continue;
+	  }
 
 	std::vector<char> sectbuf (sectBytes);
 

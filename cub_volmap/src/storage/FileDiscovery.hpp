@@ -125,6 +125,11 @@ namespace cub_volmap
 	trkPages_.clear ();
 	trkLsa_.clear ();
       }
+      void resetTrackerState () noexcept
+      {
+	trackerState_.store (0, std::memory_order_release);
+	trackerWhy_.clear ();
+      }
 
     private:
       struct TrackItem

@@ -92,6 +92,13 @@ namespace cub_volmap
       }
     struct stat fst{};
     const bool haveStat = (fstat (fileno (fp), &fst) == 0);
+    if (!haveStat || !S_ISREG (fst.st_mode))
+      {
+	std::fclose (fp);
+	snapshotDb_.clear ();
+	clearLoaded ();
+	return false;
+      }
     auto recordStat = [&] () {
       if (haveStat)
 	{
@@ -109,8 +116,8 @@ namespace cub_volmap
 	clearLoaded ();
 	return false;
       }
-    if (std::memcmp (h.magic, "CBCBMAP1", 8) != 0 || h.version != 1 || h.reclen != sizeof (BufmapRecord) || h.nrec < 0
-	|| h.nrec > (1 << 26))
+    if (std::memcmp (h.magic, "CBCBMAP1", 8) != 0 || h.version != 1 || h.reclen != sizeof (BufmapRecord)
+	|| h.nrec < 0 || h.nrec > (1 << 26) || h.nbuf < 0 || h.dirty < 0 || h.pagesize < 0 || h.tsSec < 0)
       {
 	std::fclose (fp);
 	snapshotDb_.clear ();
@@ -172,6 +179,22 @@ namespace cub_volmap
     std::sort (recs.begin (), recs.end (), [] (const BufmapRecord &a, const BufmapRecord &b) {
       return (a.volid != b.volid) ? (a.volid < b.volid) : (a.pageid < b.pageid);
     });
+    if (!recs.empty ())
+      {
+	size_t dst = 0;
+	for (size_t i = 1; i < recs.size (); i++)
+	  {
+	    if (recs[i].volid == recs[dst].volid && recs[i].pageid == recs[dst].pageid)
+	      {
+		recs[dst].flags |= recs[i].flags;
+	      }
+	    else
+	      {
+		recs[++dst] = recs[i];
+	      }
+	  }
+	recs.resize (dst + 1);
+      }
 
     recs_ = std::move (recs);
     nbuf_ = h.nbuf;

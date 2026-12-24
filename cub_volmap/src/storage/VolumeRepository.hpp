@@ -96,6 +96,11 @@ namespace cub_volmap
       bool openVolume (const std::string &path, OpenError &errOut, bool quiet = false, bool fromVinf = false,
 		       int expectedVolId = -1);
       bool scanTempDir (const std::string &dir, const std::string &prefix, const VolIdFilter &filter, bool quiet);
+      void eraseNonTempSkip (int volid);
+      void recordNonTempSkip (const SkippedVolume &sk);
+      void eraseChainNotesForVol (int volid);
+      void appendChainNoteUnique (const std::string &note);
+      void walkNoVinfChain (Volume *lastPerm, const VolIdFilter *filter, bool quiet, bool &changedOut);
 
       FdCache fdCache_;
       std::vector<std::unique_ptr<Volume>> vols_;

@@ -26,6 +26,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -37,6 +38,42 @@ namespace cub_volmap
       "backupdb", "restoredb", "checkdb", "compactdb", "vacuumdb", "loaddb", "unloaddb", "addvoldb",
       "optimizedb", "copydb", "deletedb", "renamedb", "diagdb", nullptr
     };
+
+    enum class FdMatchResult
+    {
+      NotFound,
+      Matched,
+      Denied
+    };
+
+    FdMatchResult processHoldsInode (pid_t pid, dev_t wantDev, ino_t wantIno)
+    {
+      char dirPath[64];
+      std::snprintf (dirPath, sizeof (dirPath), "/proc/%ld/fd", static_cast<long> (pid));
+      DIR *d = opendir (dirPath);
+      if (d == nullptr)
+	{
+	  return (errno == EACCES || errno == EPERM) ? FdMatchResult::Denied : FdMatchResult::NotFound;
+	}
+      const int dfd = dirfd (d);
+      FdMatchResult res = FdMatchResult::NotFound;
+      struct dirent *de = nullptr;
+      while ((de = readdir (d)) != nullptr)
+	{
+	  if (de->d_name[0] == '.')
+	    {
+	      continue;
+	    }
+	  struct stat fst{};
+	  if (fstatat (dfd, de->d_name, &fst, 0) == 0 && fst.st_dev == wantDev && fst.st_ino == wantIno)
+	    {
+	      res = FdMatchResult::Matched;
+	      break;
+	    }
+	}
+      closedir (d);
+      return res;
+    }
   }
 
   int ProcessMonitor::readCmdline (pid_t pid, char *buf, size_t bufsz, char **argv, int maxargv, bool &deniedOut)
@@ -153,23 +190,92 @@ namespace cub_volmap
 
   namespace
   {
-    bool isValueOption (const char *arg) noexcept
+    struct UtilOptSpec
     {
-      if (arg[0] != '-' || arg[1] == '\0')
+      const char *name;
+      const char *shortValOpts;
+      const char *const *longValOpts;
+    };
+
+    const char *const kBackupdbLong[] = {
+      "--dba-password", "--destination-path", "--level", "--output-file", "--sleep-msecs", "--thread-count", nullptr
+    };
+    const char *const kRestoredbLong[] = {
+      "--backup-file-path", "--keys-file-path", "--level", "--output-file", "--up-to-date", nullptr
+    };
+    const char *const kCheckdbLong[] = {"--dba-password", "--index-name", "--input-file", nullptr};
+    const char *const kCompactdbLong[] = {
+      "--Instance-lock-timeout", "--class-lock-timeout", "--dba-password", "--input-class-file",
+      "--pages-commited-once", nullptr
+    };
+    const char *const kVacuumdbLong[] = {"--dba-password", "--output-file", nullptr};
+    const char *const kLoaddbLong[] = {
+      "--data-file", "--error-control-file", "--estimated-size", "--ignore-class-file", "--index-file",
+      "--password", "--periodic-commit", "--schema-file", "--schema-file-list", "--table", "--trigger-file",
+      "--user", nullptr
+    };
+    const char *const kUnloaddbLong[] = {
+      "--cached-pages", "--data-format", "--estimated-size", "--fetcher-count", "--hash-file",
+      "--input-class-file", "--lo-count", "--output-path", "--output-prefix", "--password", "--process",
+      "--read-ahead-sectors", "--sampling-test", "--thread-count", "--use-request-pages", "--use-string-buffer",
+      "--user", nullptr
+    };
+    const char *const kAddvoldbLong[] = {
+      "--comment", "--db-volume-size", "--dba-password", "--file-path", "--max-writesize-in-sec",
+      "--purpose", "--voltype", "--volume-name", nullptr
+    };
+    const char *const kOptimizedbLong[] = {"--class-name", "--no-histogram-classes", nullptr};
+    const char *const kCopydbLong[] = {
+      "--control-file", "--extended-volume-path", "--file-path", "--lob-base-path", "--log-path",
+      "--server-name", nullptr
+    };
+    const char *const kDeletedbLong[] = {"--output-file", nullptr};
+    const char *const kRenamedbLong[] = {"--control-file", "--extended-volume-path", nullptr};
+    const char *const kDiagdbLong[] = {"--class-name", "--dump-type", "--input-file", "--output-file", nullptr};
+
+    /* Per-utility value options extracted from CUBRID 10.1-11.5 utility.h / util_admin.c. */
+    const UtilOptSpec kUtilOptSpecs[] = {
+      {"backupdb", "Dlopt", kBackupdbLong},
+      {"restoredb", "Bdklo", kRestoredbLong},
+      {"checkdb", "Iip", kCheckdbLong},
+      {"compactdb", "Icip", kCompactdbLong},
+      {"vacuumdb", "op", kVacuumdbLong},
+      {"loaddb", "cdeipstu", kLoaddbLong},
+      {"unloaddb", "Oiptu", kUnloaddbLong},
+      {"addvoldb", "Fnpt", kAddvoldbLong},
+      {"optimizedb", "n", kOptimizedbLong},
+      {"copydb", "BEFLi", kCopydbLong},
+      {"deletedb", "o", kDeletedbLong},
+      {"renamedb", "Ei", kRenamedbLong},
+      {"diagdb", "dino", kDiagdbLong},
+    };
+
+    bool isValueOption (const char *utilName, const char *arg) noexcept
+    {
+      if (utilName == nullptr || arg == nullptr || arg[0] != '-' || arg[1] == '\0')
+	{
+	  return false;
+	}
+      const UtilOptSpec *spec = nullptr;
+      for (const auto &entry : kUtilOptSpecs)
+	{
+	  if (std::strcmp (entry.name, utilName) == 0)
+	    {
+	      spec = &entry;
+	      break;
+	    }
+	}
+      if (spec == nullptr)
 	{
 	  return false;
 	}
       if (arg[1] != '-')
 	{
-	  return arg[2] == '\0' && std::strchr ("DupoLFEPBlsidt", arg[1]) != nullptr;
+	  return arg[2] == '\0' && std::strchr (spec->shortValOpts, arg[1]) != nullptr;
 	}
-      static const char *const kLongValOpts[] = {
-	"--user", "--password", "--destination-path", "--output-file", "--vol-path", "--log-path",
-	"--lob-base-path", "--file-path", nullptr
-      };
-      for (int i = 0; kLongValOpts[i] != nullptr; i++)
+      for (int i = 0; spec->longValOpts[i] != nullptr; i++)
 	{
-	  if (std::strcmp (arg, kLongValOpts[i]) == 0)
+	  if (std::strcmp (arg, spec->longValOpts[i]) == 0)
 	    {
 	      return true;
 	    }
@@ -352,6 +458,7 @@ namespace cub_volmap
 
     np.scanned = true;
     bool sawProcDenied = false;
+    std::vector<pid_t> serverCands;
     struct dirent *de = nullptr;
     while ((de = readdir (d)) != nullptr)
       {
@@ -370,9 +477,9 @@ namespace cub_volmap
 	const char *a0 = FormatUtil::basenameOf (argv[0]);
 	if (std::strcmp (a0, "cub_server") == 0)
 	  {
-	    if (np.serverPid == 0 && dbName == argv[1])
+	    if (dbName == argv[1])
 	      {
-		np.serverPid = pid;
+		serverCands.push_back (pid);
 	      }
 	    continue;
 	  }
@@ -392,14 +499,20 @@ namespace cub_volmap
 	  {
 	    continue;
 	  }
+	bool endOfOpts = false;
 	for (int k = 2; k < argc; k++)
 	  {
-	    if (isValueOption (argv[k]))
+	    if (!endOfOpts && std::strcmp (argv[k], "--") == 0)
+	      {
+		endOfOpts = true;
+		continue;
+	      }
+	    if (!endOfOpts && isValueOption (kUtilNames[ui], argv[k]))
 	      {
 		k++;
 		continue;
 	      }
-	    if (argv[k][0] != '-'
+	    if ((endOfOpts || argv[k][0] != '-')
 		&& (dbName == argv[k]
 		    || (std::strncmp (argv[k], dbName.c_str (), dbName.size ()) == 0
 			&& argv[k][dbName.size ()] == '@')))
@@ -417,12 +530,74 @@ namespace cub_volmap
       }
     closedir (d);
 
+    /* Always inspect the active log F_GETLK holder first so multiple cub_server
+     * instances sharing the same DB name are attributed accurately (and offline
+     * copies with an unlocked _lgat never borrow another instance's PID). */
+    np.logLockPid = -1;
+    std::string lgPath;
+    if (!DatabaseConfig::findPathInVinf (vinfPath, kActiveLogVolId, lgPath))
+      {
+	lgPath = activeLogPath;
+      }
+    struct stat lgSt{};
+    bool haveLgStat = false;
+    if (!lgPath.empty ())
+      {
+	const int fd = open (lgPath.c_str (), O_RDONLY);
+	if (fd >= 0)
+	  {
+	    haveLgStat = (fstat (fd, &lgSt) == 0);
+	    struct flock fl;
+	    std::memset (&fl, 0, sizeof (fl));
+	    fl.l_type = F_WRLCK;
+	    fl.l_whence = SEEK_SET;
+	    np.logLockPid = (fcntl (fd, F_GETLK, &fl) == 0) ? ((fl.l_type == F_UNLCK) ? 0 : fl.l_pid) : -1;
+	    close (fd);
+	  }
+      }
+
+    if (np.logLockPid > 0)
+      {
+	for (pid_t cand : serverCands)
+	  {
+	    if (cand == np.logLockPid)
+	      {
+		np.serverPid = cand;
+		break;
+	      }
+	  }
+      }
+    else if (np.logLockPid == 0 && haveLgStat && !serverCands.empty ())
+      {
+	bool sawFdDenied = false;
+	for (pid_t cand : serverCands)
+	  {
+	    const FdMatchResult mr = processHoldsInode (cand, lgSt.st_dev, lgSt.st_ino);
+	    if (mr == FdMatchResult::Matched)
+	      {
+		np.serverPid = cand;
+		break;
+	      }
+	    if (mr == FdMatchResult::Denied)
+	      {
+		sawFdDenied = true;
+	      }
+	  }
+	if (np.serverPid == 0 && sawFdDenied)
+	  {
+	    np.procRestricted = true;
+	  }
+      }
+    else if (np.logLockPid < 0 && !serverCands.empty ())
+      {
+	np.serverPid = serverCands[0];
+      }
+
     if (np.serverPid == 0 && geteuid () != 0 && (sawProcDenied || isProcHidePidRestricted ()))
       {
 	np.procRestricted = true;
       }
 
-    np.logLockPid = -1;
     if (np.serverPid > 0)
       {
 	np.serverElapsed = readProcessElapsed (np.serverPid);
@@ -434,25 +609,6 @@ namespace cub_volmap
 	else
 	  {
 	    np.serverRegistered = -1;
-	  }
-
-	std::string lgPath;
-	if (!DatabaseConfig::findPathInVinf (vinfPath, kActiveLogVolId, lgPath))
-	  {
-	    lgPath = activeLogPath;
-	  }
-	if (!lgPath.empty ())
-	  {
-	    const int fd = open (lgPath.c_str (), O_RDONLY);
-	    if (fd >= 0)
-	      {
-		struct flock fl;
-		std::memset (&fl, 0, sizeof (fl));
-		fl.l_type = F_WRLCK;
-		fl.l_whence = SEEK_SET;
-		np.logLockPid = (fcntl (fd, F_GETLK, &fl) == 0) ? ((fl.l_type == F_UNLCK) ? 0 : fl.l_pid) : -1;
-		close (fd);
-	      }
 	  }
       }
     snap_ = std::move (np);
@@ -508,6 +664,35 @@ namespace cub_volmap
     return out;
   }
 
+  std::string ProcessMonitor::serverStateDetail (int shutdownState) const
+  {
+    if (!snap_.scanned)
+      {
+	return "/proc not readable";
+      }
+    if (snap_.procRestricted)
+      {
+	return "/proc hidepid or permission restricted";
+      }
+    if (snap_.serverPid > 0 && snap_.serverRegistered == 1)
+      {
+	return "";
+      }
+    if (snap_.serverPid > 0 && snap_.serverRegistered == -1)
+      {
+	return "registration with cub_master is unverified (<11.1 or /proc/net/unix unreadable)";
+      }
+    if (snap_.serverPid > 0)
+      {
+	return "not registered with cub_master (recovering, or master not running)";
+      }
+    if (shutdownState == 0)
+      {
+	return "not shut down cleanly: restart recovery has not run (or runs elsewhere)";
+      }
+    return "";
+  }
+
   const char *ProcessMonitor::serverStateName () const noexcept
   {
     if (!snap_.scanned || snap_.procRestricted)
@@ -524,7 +709,7 @@ namespace cub_volmap
       }
     if (snap_.serverPid > 0)
       {
-	return "not registered with cub_master (recovering, or master not running)";
+	return "not_registered";
       }
     return "not_running";
   }

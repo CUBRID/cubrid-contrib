@@ -16,9 +16,11 @@
 #
 # release.sh - build and package a cub_volmap release for GitHub Releases.
 #
-#   1. builds the release binary with tools/build_musl.sh: fully static against
-#      musl, no kernel floor, so the one file runs on x86-64 Linux without
-#      installing anything (actual RHEL/CentOS 6 / kernel 2.6.32 runtime unverified; VOLMAP_VERSION=<version>),
+#   1. builds the release binary with tools/build_release.sh: fully static
+#      clang++ + LLVM runtimes (libc++, libc++abi, libunwind, compiler-rt) + musl
+#      with zero GNU runtime objects and no kernel floor, so the one file runs on
+#      x86-64 Linux without installing anything (actual RHEL/CentOS 6 / kernel 2.6.32
+#      runtime unverified; VOLMAP_VERSION=<version>),
 #   2. checks --version / --help, PT_INTERP absence and NT_GNU_ABI_TAG absence,
 #   3. packages dist/cub_volmap-<version>-linux-x86_64.tar.gz (+ .sha256) with
 #      LICENSE, NOTICE, README.md and docs/usage.md, and also dist/cub_volmap
@@ -37,10 +39,10 @@
 #                      not a release build (the check in step 2 is relaxed)
 #     --allow-dynamic  with --glibc: accept a glibc-dynamic binary
 #
-# Environment: VOLMAP_VERSION is set from <version>; SRC, JOBS, MUSL_TOOLCHAIN,
-# MUSL_URL and MUSL_SHA256 pass through to tools/build_musl.sh (CXX too, for
-# --glibc). The GitHub Actions workflow (tools/ci/cub_volmap-release.yml) runs
-# this script unchanged on ubuntu-latest; build_musl.sh fetches the toolchain.
+# Environment: VOLMAP_VERSION is set from <version>; SRC, JOBS, VOLMAP_CACHE_DIR,
+# CC and CXX pass through to tools/build_release.sh (CXX too, for --glibc).
+# The GitHub Actions workflow (tools/ci/cub_volmap-release.yml) runs this script
+# unchanged with pinned clang-22.
 set -eu
 SELF=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$SELF/.." && pwd)
@@ -94,7 +96,7 @@ TARBALL="$DIST/cub_volmap-$VERSION-linux-x86_64.tar.gz"
 BARE="$DIST/cub_volmap"
 NOTES="$DIST/RELEASE_NOTES-$VERSION.md"
 
-for f in LICENSE NOTICE README.md docs/usage.md third_party/cubrid_headers/HEADER_SOURCE.txt; do
+for f in LICENSE NOTICE LICENSES/musl-COPYRIGHT LICENSES/llvm-LICENSE.TXT README.md docs/usage.md third_party/cubrid_headers/HEADER_SOURCE.txt; do
   [ -f "$ROOT/$f" ] || { echo "release: missing $f" >&2; exit 1; }
 done
 
@@ -124,8 +126,8 @@ if [ "$GLIBC" -eq 1 ]; then
   echo "== 1. build (VOLMAP_VERSION=$VERSION, --glibc: tools/build_standalone.sh)"
   VOLMAP_VERSION="$VERSION" OUT="$BIN" sh "$SELF/build_standalone.sh"
 else
-  echo "== 1. build (VOLMAP_VERSION=$VERSION, musl static: tools/build_musl.sh)"
-  VOLMAP_VERSION="$VERSION" OUT="$BIN" sh "$SELF/build_musl.sh"
+  echo "== 1. build (VOLMAP_VERSION=$VERSION, clang+LLVM+musl static: tools/build_release.sh)"
+  VOLMAP_VERSION="$VERSION" OUT="$BIN" sh "$SELF/build_release.sh"
 fi
 
 echo "== 2. binary checks"
@@ -150,7 +152,7 @@ if readelf -n "$BIN" 2>/dev/null | grep -q NT_GNU_ABI_TAG; then
   if [ "$GLIBC" -eq 1 ]; then
     echo "  warning: NT_GNU_ABI_TAG present - kernel >= 3.2 required (--glibc build)" >&2
   else
-    echo "release: NT_GNU_ABI_TAG present - this is not a musl build" >&2; exit 1
+    echo "release: NT_GNU_ABI_TAG present - this is not a musl release build" >&2; exit 1
   fi
 else
   echo "  ok  no NT_GNU_ABI_TAG (no kernel floor; actual RHEL/CentOS 6 runtime unverified)"
@@ -163,11 +165,30 @@ else
 fi
 
 echo "== 3. package"
+mkdir -p "$STAGE/LICENSES"
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" "$STAGE/"
+cp "$ROOT/LICENSES/musl-COPYRIGHT" "$ROOT/LICENSES/llvm-LICENSE.TXT" "$STAGE/LICENSES/"
 cp "$ROOT/docs/usage.md" "$STAGE/docs/"
 cp "$ROOT/third_party/cubrid_headers/HEADER_SOURCE.txt" "$STAGE/HEADER_SOURCE.txt"
+# Cross-check packaged third-party license texts against the cached build sources when available.
+if [ "$GLIBC" -eq 0 ]; then
+  TC_CACHE="${VOLMAP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cub_volmap-toolchain}"
+  for lic_pair in "musl-COPYRIGHT:LICENSES/musl-COPYRIGHT" "llvm-LICENSE.TXT:LICENSES/llvm-LICENSE.TXT"; do
+    src_name="${lic_pair%%:*}"
+    repo_rel="${lic_pair#*:}"
+    cached_lic=$(find "$TC_CACHE" -maxdepth 3 -path "*/licenses/$src_name" -type f 2>/dev/null | head -n 1 || true)
+    if [ -n "$cached_lic" ]; then
+      if ! cmp -s "$cached_lic" "$ROOT/$repo_rel"; then
+        echo "release: $repo_rel does not match cached build source $cached_lic" >&2
+        exit 1
+      fi
+    fi
+  done
+  echo "  ok  LICENSES/ matches cached toolchain originals"
+fi
 chmod 0755 "$BIN"
-chmod 0644 "$STAGE/LICENSE" "$STAGE/NOTICE" "$STAGE/README.md" "$STAGE/docs/usage.md" "$STAGE/HEADER_SOURCE.txt"
+chmod 0644 "$STAGE/LICENSE" "$STAGE/NOTICE" "$STAGE/README.md" "$STAGE/docs/usage.md" \
+  "$STAGE/HEADER_SOURCE.txt" "$STAGE/LICENSES/musl-COPYRIGHT" "$STAGE/LICENSES/llvm-LICENSE.TXT"
 # Deterministic archive: fixed owner, sorted names, mtime from the commit when available.
 MTIME="${SOURCE_DATE_EPOCH:-}"
 if [ -z "$MTIME" ] && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -214,7 +235,7 @@ Read-only, zero-lock visualizer and inspector for CUBRID volume files.
 
 ## Install
 
-One static Linux x86-64 binary (musl, no \`PT_INTERP\`, no \`NT_GNU_ABI_TAG\` kernel floor). Actual runtime on RHEL/CentOS 6 (kernel 2.6.32) is unverified.
+One static Linux x86-64 binary (clang + libc++ / libc++abi / libunwind / compiler-rt + musl, zero GNU runtime objects, no \`PT_INTERP\`, no \`NT_GNU_ABI_TAG\` kernel floor). Actual runtime on RHEL/CentOS 6 (kernel 2.6.32) is unverified.
 
 \`\`\`sh
 # binary only
@@ -231,8 +252,8 @@ tar xzf $(basename "$TARBALL") && $STAGE_NAME/cub_volmap --version
 
 | File | Contents |
 |---|---|
-| \`cub_volmap\` | the binary alone (static, musl) |
-| \`$(basename "$TARBALL")\` | the same binary with LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt |
+| \`cub_volmap\` | the binary alone (static, clang + LLVM runtimes + musl) |
+| \`$(basename "$TARBALL")\` | the same binary with LICENSE, NOTICE, LICENSES/, README.md, docs/usage.md, HEADER_SOURCE.txt |
 | \`cub_volmap.sha256\`, \`$(basename "$TARBALL").sha256\` | SHA-256 checksums (\`sha256sum -c <file>.sha256\`) |
 
 ### SHA-256

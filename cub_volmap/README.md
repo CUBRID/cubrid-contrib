@@ -7,7 +7,7 @@ Read-only, zero-lock visualizer and inspector for CUBRID volume files (`10.1–1
 
 ## Install
 
-One prebuilt binary per release, from **GitHub Releases**. It is a static musl build: nothing to install, no glibc version to match, and no `NT_GNU_ABI_TAG` kernel-version floor (targets x86-64 Linux from older kernels such as RHEL/CentOS 6 / kernel 2.6.32; runtime on actual RHEL/CentOS 6 is **unverified**). Download it on any machine and copy it where it is needed.
+One prebuilt binary per release, from **GitHub Releases**. It is a static `clang` + LLVM runtimes (`libc++`, `libc++abi`, `libunwind`, `compiler-rt`) + `musl` build with zero GNU runtime objects: nothing to install, no glibc version to match, and no `NT_GNU_ABI_TAG` kernel-version floor (targets x86-64 Linux from older kernels such as RHEL/CentOS 6 / kernel 2.6.32; runtime on actual RHEL/CentOS 6 is **unverified**). Download it on any machine and copy it where it is needed.
 
 ```sh
 # latest release: look up the newest cub_volmap-v* tag, then fetch the binary alone
@@ -51,7 +51,8 @@ Additional regression check scripts in `tools/`:
 - `tools/check-heap-slots.sh` — verifies `PAGE_HEAP` slot 0 / bestspace map dead stats, slot labels, and `[OOS]` gating
 - `tools/check-version-detect.sh` — verifies `_lgat` release validation, fallback guards, and v10.0 `BelowMin` handling
 - `tools/check-proc-monitor.sh` — verifies per-utility value-option parsing and `_lgat` `F_GETLK` server PID matching
-- `tools/check-diskio.sh` — verifies `/proc/diskstats` error metric clearing and transient failure recovery
+- `tools/check-diskio.sh` — verifies `/proc/diskstats` error clearing, transient recovery, PID-change reset, and overlayfs `/proc/<pid>/io` sampling
+- `tools/check-build-warnings.sh` — verifies both dev (`g++`) and release (`clang++`) builds emit 0 warnings
 
 Vendored headers in `third_party/cubrid_headers/` comprise 16 unmodified CUBRID `develop` headers (pinned commit in `HEADER_SOURCE.txt`, not a release tag), 2 generated headers (`gen/`), and 2 minimal stubs (`stub/`).
 
@@ -103,24 +104,24 @@ Supports `REF=<tag|sha>` and `SRC=/path/to/cubrid` (refuses `--update` if target
 
 ## Releases
 
-Each release ships one Linux x86-64 binary, linked statically against musl by `tools/build_musl.sh`: no glibc or libstdc++ requirement and no kernel-version floor (no `NT_GNU_ABI_TAG`; actual RHEL/CentOS 6 / kernel 2.6.32 execution is **unverified**). See [Install](#install) for downloading it.
+Each release ships one Linux x86-64 binary compiled with `clang++` and linked statically against LLVM runtimes (`libc++`, `libc++abi`, `libunwind`, `compiler-rt`) and `musl` built from pinned official sources by `tools/build_release.sh`: zero GNU runtime objects (`libstdc++`, `libgcc`, `libgcc_eh`, GCC `crtbegin`/`crtend`), no glibc requirement, and no kernel-version floor (no `NT_GNU_ABI_TAG`; actual RHEL/CentOS 6 / kernel 2.6.32 execution is **unverified**). See [Install](#install) for downloading it.
 
 | Item | Convention |
 |---|---|
 | Git tag | `cub_volmap-v<X.Y[.Z]>` (e.g. `cub_volmap-v0.7`); the version string is passed to the build as `VOLMAP_VERSION` and shown by `--version` |
-| Assets | `cub_volmap` (the binary alone) and `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (binary, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt), each with a `.sha256` |
+| Assets | `cub_volmap` (the binary alone) and `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (binary, LICENSE, NOTICE, `LICENSES/musl-COPYRIGHT`, `LICENSES/llvm-LICENSE.TXT`, README.md, docs/usage.md, HEADER_SOURCE.txt), each with a `.sha256` |
 | Release notes | Generated `RELEASE_NOTES-<X.Y>.md`: install lines, header provenance, supported range, checksums; the **Changes** section is written by hand before publishing |
 
 ```sh
 # cut a release (maintainers)
-sh tools/release.sh 0.7            # musl static build + checks + dist/: binary, tarball, .sha256, notes
+sh tools/release.sh 0.7            # clang+LLVM+musl static build + checks + dist/: binary, tarball, .sha256, notes
 git tag -a cub_volmap-v0.7 -m "cub_volmap 0.7" && git push origin cub_volmap-v0.7
 sh tools/release.sh 0.7 --publish  # or let the workflow below create the draft release
 ```
 
-`tools/build_musl.sh` uses `x86_64-linux-musl-g++` from `$CXX`, `PATH` or `/opt/x86_64-linux-musl-cross`; when none is present it downloads the musl.cc cross toolchain to that directory and verifies it against the SHA-256 pinned in the script. `sh tools/release.sh 0.7 --glibc` builds with the host `g++` instead (static glibc, kernel >= 3.2; not for releases).
+`tools/build_release.sh` downloads `musl 1.2.6` and `LLVM 22.1.8` official source tarballs into `${XDG_CACHE_HOME:-$HOME/.cache}/cub_volmap-toolchain`, verifies their pinned SHA-256 checksums, builds them with `clang`/`clang++` against kernel UAPI headers only (never host `/usr/local/musl` or glibc), caches the built toolchain, and checks the linker map and `.comment` section for zero GNU/GCC traces. `sh tools/release.sh 0.7 --glibc` builds with the host `g++` instead (static glibc, kernel >= 3.2; not for releases).
 
-`tools/ci/cub_volmap-release.yml` is a GitHub Actions workflow for the monorepo root (`.github/workflows/`): pull requests touching the tool get a musl build, a run of the binary inside a `centos:6` container and a CLI smoke check; a pushed `cub_volmap-v*` tag does the same and opens a **draft** release with the assets; `workflow_dispatch` packages a given version without releasing.
+`tools/ci/cub_volmap-release.yml` is a GitHub Actions workflow for the monorepo root (`.github/workflows/`): pull requests touching the tool run the pinned `clang-22` static release build, `tools/check-build-warnings.sh`, a run of the binary inside a `centos:6` container, and a CLI smoke check; a pushed `cub_volmap-v*` tag does the same and opens a **draft** release with the assets; `workflow_dispatch` packages a given version without releasing.
 
 ## Limitations
 

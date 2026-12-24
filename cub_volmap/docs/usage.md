@@ -112,7 +112,7 @@ cub_volmap [옵션] <database-name | vinf-path | volume-file>
 `[sp/rtn/tab]drill-down [1-3]box [f]iles [bksp]up [<>]volfile [r]efresh [a]uto [m]resid [!]diag [l]한글 [h]elp [q]uit` 순이다
 (`b` = 버퍼풀 층 토글 `--bufmap` 지정 시, `p` = 논리 체인 뷰, `c` = 커서 스타일 토글, `g` = ASCII 테두리·배지 — 키바에는 안 나오지만 동작한다).
 
-`[r]` 와 자동 새로고침(`a`)은 지도를 다시 읽을 뿐 아니라 **라이브 볼륨 목록(`rescanLiveVolumes`)도 재스캔**한다: `_vinf` 에 `addvoldb` 등으로 새로 추가된 영구 볼륨(vinf 미지정 시 볼륨 헤더 체인의 새 `next_volid` 포함)과 쿼리 spill 용 temp 볼륨(`<db>_t<NNNNN>`)을 즉시 목록에 반영하고, 이전에 실패해 스킵된 영구 볼륨이 복구되면 스킵·진단 항목을 자동 제거하며, 사라진 temp 볼륨을 제거하고 기존 영구 볼륨의 inode 변경 시 재시작 권고 경고를 띄운다. `DiskIoMonitor` 는 유휴 3초/활성 1초 간격으로 상시 관측하며, 1초 주기 `ProcessMonitor::scan` 과 보류(`hold_`)는 `gateActive` 일 때만 동작하고 `a`·`m`·`b` 토글 시 즉시 1회 갱신해 헤더의 `server: ...`(또는 `⏸ ... paused`)에 반영한다. `⚠ N [!]` 진단 배지는 초기 스캔 완료 후 및 새로고침·볼륨 목록 변경·볼륨 전환 시(`refreshLiveDiagnostics()`) 갱신된다.
+`[r]` 와 자동 새로고침(`a`)은 지도를 다시 읽을 뿐 아니라 **라이브 볼륨 목록(`rescanLiveVolumes`)도 재스캔**한다: `_vinf` 에 `addvoldb` 등으로 새로 추가된 영구 볼륨(vinf 미지정 시 볼륨 헤더 체인의 새 `next_volid` 포함)과 쿼리 spill 용 temp 볼륨(`<db>_t<NNNNN>`)을 즉시 목록에 반영하고, 이전에 실패해 스킵된 영구 볼륨이 복구되면 스킵·진단 항목을 자동 제거하며, 사라진 temp 볼륨을 제거하고 기존 영구 볼륨의 inode 변경 시 재시작 권고 경고를 띄운다. `DiskIoMonitor` 와 `ProcessMonitor::scan` 은 `gateActive` 와 무관하게 상시 실행(활성 1초/유휴 3초)되며, `gateActive` 는 보류(`hold_`) 일시정지만 제어한다(`a`·`m`·`b` 토글 시 즉시 1회 재판정해 헤더의 `server: ...` / 유틸리티 또는 `⏸ ... paused` 에 반영). `⚠ N [!]` 진단 배지는 초기 스캔 완료 후 및 새로고침·볼륨 목록 변경·볼륨 전환 시(`refreshLiveDiagnostics()`) 갱신된다.
 
 ### 옆에서 도는 것의 감지 (/proc 만 읽는다)
 
@@ -122,7 +122,7 @@ JSON(`server`·`maintenance`·`disk`)에 적히고, 인터랙티브에서는 2�
 
 | 신호 | 어떻게 아는가 | 인터랙티브·게이트 동작 |
 |---|---|---|
-| 보류 게이트 (`gateActive`) | `gateActive = deep \|\| (autoRefresh && (residency \|\| bufmap))` — 스캔·새로고침 일시정지(`hold_`)와 1초 주기 `ProcessMonitor::scan` 은 `gateActive` 일 때만 동작한다 (`DiskIoMonitor` 는 항상 유지). `a`·`m`·`b` 토글 시 즉시 1회 재판정 | 게이트가 꺼져 있으면 고아 `cub_server` 나 유틸리티가 있어도 스캔을 멈추지 않고 `⏸ ... paused` 대신 정보성 `server: ...` 만 표시. 배치 `--deep` 은 보류 사유가 있으면 stderr 경고 후 deep 스캔을 건너뛴다 |
+| 보류 게이트 (`gateActive`) | `gateActive = deep \|\| (autoRefresh && (residency \|\| bufmap))` — 스캔·새로고침 일시정지(`hold_`)만 `gateActive` 일 때 동작하며, `ProcessMonitor::scan`·`DiskIoMonitor` 는 상시 실행된다(활성 1초/유휴 3초). `a`·`m`·`b` 토글 시 즉시 1회 재판정 | 게이트가 꺼져 있어도 `server:` 와 실행 중 유틸리티를 헤더에 표시하되, 스캔을 멈추지 않고 `⏸ ... paused` 로 전환하지 않는다. 배치 `--deep` 은 보류 사유가 있으면 stderr 경고 후 deep 스캔을 건너뛴다 |
 | 유틸리티 실행 중 (`backupdb`·`restoredb`·`checkdb`·`compactdb`·`vacuumdb`·`loaddb`·`unloaddb`·`addvoldb`·`optimizedb`·`copydb`·`deletedb`·`renamedb`·`diagdb`) | `cubrid`/`cub_admin <유틸> … <db>` 명령줄(각 유틸리티가 값을 받는 옵션의 인자만 건너뛰고 위치 인자가 DB 이름과 정확히 일치하거나 `<db>@<host>` 형태일 때만 매칭 — 예: `loaddb -u demodb otherdb` 오탐 방지, `compactdb -d demodb`·`restoredb -p demodb`·`checkdb demodb@localhost` 감지). 어느 계정이든 읽을 수 있다. 엔진은 "백업 중"을 메모리에만 두고 로그 헤더에 적지 않으므로 이 프로세스가 서버 밖의 유일한 표시다 | `gateActive` 일 때 헤더에 `⏸ backupdb running (pid, 경과) - scan/refresh paused, r = continue` 를 띄우고 초기 스캔과 자동 새로고침을 멈춘다. `r` 을 누르면 그 실행이 끝날 때까지 무시하고 계속한다. 끝나면 1초 안에 알아채고 스스로 재개한다 |
 | 서버 마스터 미등록 | `cub_server <db>` 프로세스는 있는데 `/proc/net/unix` 에 그 pid 의 `cubrid_tcp_setup_server<pid>` 가 없다. 서버는 `boot_restart_server`(재시작 복구 포함)를 마친 뒤에야 `css_init` 으로 마스터에 등록하고 이 소켓을 열며, 파일은 지워지지만 이름은 서버가 사는 동안 소켓 표에 남는다. **11.1 이상만** — 그 전 릴리스는 이 소켓 이름이 임시 난수(CBRD-23914 이전)라 등록을 볼 수 없다. 로그의 릴리스가 11.1 미만이면 이 판정을 쓰지 않고 `running, unverified` 로 적으며 멈추지 않는다(`/proc/net/unix` 를 읽을 수 없는 환경에서도 `running, unverified` 로 처리해 오탐 일시정지를 막는다) | `gateActive` 일 때만 `⏸ cub_server not registered with cub_master (recovering, or master not running)` 로 멈춘다 (마스터 없이 뜬 고아 서버도 동일) |
 | 서버가 DB 를 열고 있는가 | 액티브 로그(`_lgat`)의 fcntl 쓰기 락을 `F_GETLK` 로 본다 — 락을 잡지 않고 보유자 pid 만 돌려준다. 같은 이름의 `cub_server` 가 여럿일 때는 이 PID 와 일치하는 서버만 선택한다. `_lgat` 이 잠겨 있지 않지만(`file_lock=no` 등) 동명 `cub_server` 후보가 있으면 `/proc/<pid>/fd` 의 장치·inode 를 `_lgat` 과 대조해 일치하는 프로세스만 귀속하며, 권한 부족(`EACCES`/`EPERM`)으로 대조할 수 없으면 `not_running` 대신 `unknown` 으로 표시한다(오프라인 사본은 여전히 `not_running`). 모든 릴리스가 로그 초기화 때(복구보다 먼저) 락을 잡으므로 기동·복구·실행 중 어느 단계인지는 가리지 않는다 | `server:` 줄과 JSON `log_lock_pid` |
@@ -141,7 +141,7 @@ JSON(`server`·`maintenance`·`disk`)에 적히고, 인터랙티브에서는 2�
 - 다른 호스트에서 도는 백업·유틸리티(공유 스토리지, HA). 이 호스트의 `/proc` 에 없다.
 - `/proc` 이 `hidepid=1`/`2` 또는 권한 제한으로 마운트된 비-root 환경에서 다른 계정의 `cub_server` 를 찾지 못하면 `server:` 줄과 JSON `server.state` 를 `unknown` 으로 구분한다(`holdReason()`·`--deep` 스킵·종료코드는 변하지 않음).
 - 컨테이너 안에서 `/proc/diskstats` 는 호스트 전체 값이다. 볼륨이 놓인 디스크의 혼잡이라는 점은 같다.
-- 오버레이 같은 가상 파일시스템 위의 볼륨은 블록 장치를 찾지 못해 `disk:` 줄이 없다.
+- 오버레이 같은 가상 파일시스템 위의 볼륨은 블록 장치(`device`/`busy_pct`/`mb_s`)를 찾지 못하지만, `/proc/<cub_server pid>/io` 를 읽을 수 있으면 배치 `disk: unavailable; cub_server X.X MB/s` 및 JSON `{"device": null, "busy_pct": null, "mb_s": null, "server_mb_s": X.X}` 로 서버 I/O 는 계속 표시한다(읽을 수 없으면 `disk:` 줄 생략 / JSON `null`).
 - 유틸리티가 어느 단계에 있는지(백업의 진행률 등). 프로세스의 존재와 경과 시간만 안다.
 
 화면: 1행 범례 / 2행 `[n/N]` 볼륨 헤더 / 3행 공백 / 4행~ **라운드 프레임 지도** — 상단 테두리 우측에 할당 통계(pages/idle/owner switches), 하단 테두리 우측에 볼륨 파일 경로가 inset으로 / 하단 인스펙션 2줄 + 키 목록 /
@@ -153,8 +153,10 @@ JSON(`server`·`maintenance`·`disk`)에 적히고, 인터랙티브에서는 2�
 
 **3스레드 구조**: 스캔·새로고침(r/자동)·상주 재읽기는 배치 워커에서, 콜드 섹터의 오버레이 1MB
 읽기는 저지연 워커의 캐시 워밍으로 돈다 — 콜드 디스크에서도 키 입력·화면은 수십 ms 안에
-반응한다(콜드 새로고침 중에도 ≤0.1s 실측). 'r'을 누르면 "refreshing in background..." 후
-백그라운드로 완료되며, 지도는 완료 시점에 갱신된다.
+반응한다(콜드 새로고침 중에도 ≤0.1s 실측). 드릴다운은 워밍이 15ms 안에 끝나지 않으면 UI 스레드에서
+디스크를 읽지 않고 `loading...` 상태를 먼저 그리며, 완료된 페이지 버퍼는 패널·슬롯·인스펙터가 공유한다.
+SGR 마우스 릴리스(`'m'`) 이벤트는 재그리기를 건너뛰며, OVF 체인 동기 스캔은 `64` 페이지/`10ms` 로 상한한다.
+'r'을 누르면 "refreshing in background..." 후 백그라운드로 완료되며, 지도는 완료 시점에 갱신된다.
 
 | 입력 | 동작 |
 |---|---|
@@ -259,7 +261,7 @@ JSON 최상위에는 정수 필드 `"schema_version": 1` 이 포함된다.
 | `discovery` | object | `{tracker: "read"\|"off"\|"unreadable", tracker_files, probed_sectors, reason}` |
 | `server` | object | `{state, state_detail, pid, registered, up_sec, log_lock_pid}` (`state` 는 아래 고정 열거값 5종, `state_detail` 은 부가 설명 문자열 또는 `null`) |
 | `maintenance` | object\|null | 실행 중인 유틸리티 `{utility, pid, elapsed_sec}` 또는 `null` |
-| `disk` | object\|null | `{device, busy_pct, mb_s, server_mb_s}` 또는 `null` |
+| `disk` | object\|null | `{device, busy_pct, mb_s, server_mb_s}` (블록 장치 미확인·`/proc/<pid>/io` 가독 시 `device`/`busy_pct`/`mb_s` 는 `null`, `server_mb_s` 만 수치) 또는 `null` |
 | `chain_notes` | array | vinf 없이 볼륨 파일 직접 열기 시 헤더 체인 안내(`basename fallback`·`chain broken`·`single volume`) 문자열 배열 (`chain broken`·`single volume` 은 `skipped_volumes` 에도 함께 기록) |
 | `bufmap` | object (선택) | `--bufmap` 시 `{snapshot_epoch, num_buffers, resident, unflushed_pages, log_append_lsa, log_flushed_lsa, log_eof_lsa, oldest_dirty_lsa}` (`unflushed_pages` 는 `DIRTY \| FLUSHING` 합산) |
 | `volumes` | array | 볼륨별 통계 (`volid`, `path`, `purpose`=`permanent`\|`temporary`\|`unknown`, `iopagesize`, `storage_format`, `stab_trusted`, `sectors_total`, `sectors_reserved`, `pages_allocated`, `owner_switches`, `unknown_sectors`, `unverified_owner_sectors`, `tde_pages_probed`, `idle_pages`, `idle_pct`, `fragmentation_pct`, `media_rotational`, `buffered_pages`, `unflushed_pages`, `flushing_pages`, `buffered_freed_pages`; `stab_trusted` 가 `false` 면 `sectors_reserved`·`unknown_sectors`·`idle_pages`·`idle_pct`·`fragmentation_pct` 는 `null`, `unverified_owner_sectors` 는 헤더 볼륨이 스킵된 기존 파일에서 저우선순위 폴백으로만 소유가 추정된 섹터 수(정상 실행 시 `0`), `<= 10.0` 등 헤더 호환 불가 시 `purpose`=`"unknown"`) |
@@ -322,11 +324,12 @@ cub_volmap /path/to/olddb_vinf                          # 서버 없는 장비�
   - `tools/check-heap-slots.sh` — `PAGE_HEAP` 슬롯 0·bestspace map dead 제외, 라벨, `[OOS]` 조건 검증
   - `tools/check-version-detect.sh` — `_lgat` 릴리스 검증, 미검증 폴백 차단, v10.0 `BelowMin` 처리 검증
   - `tools/check-proc-monitor.sh` — 유틸리티별 값 옵션 파싱 및 `_lgat` `F_GETLK` 서버 PID 매칭 검증
-  - `tools/check-diskio.sh` — `/proc/diskstats` 오류 시 지표 초기화 및 일시 오류 복구 검증
+  - `tools/check-diskio.sh` — `/proc/diskstats` 오류 시 지표 초기화, 일시 오류 복구, PID 변경 초기화, overlayfs `/proc/<pid>/io` 독립 수집 검증
+  - `tools/check-build-warnings.sh` — 개발(`g++`)·릴리스(`clang++`) 빌드 양쪽 경고 0건 검증
 
 ### 바이너리 받기 (GitHub Releases)
 
-릴리스마다 바이너리는 하나다. musl 로 정적 링크한 파일이라 설치할 라이브러리가 없고, 커널 버전 하한(`NT_GNU_ABI_TAG`)도 없다(실제 RHEL/CentOS 6 · 커널 2.6.32 실행은 **미검증**). 어느 OS 에서 받든 상관없고, 받은 파일을 필요한 장비로 복사하면 된다.
+릴리스마다 바이너리는 하나다. `clang` + LLVM 런타임(`libc++`, `libc++abi`, `libunwind`, `compiler-rt`) + `musl` 로 정적 링크한 파일(GNU 런타임 오브젝트 0건)이라 설치할 라이브러리가 없고, 커널 버전 하한(`NT_GNU_ABI_TAG`)도 없다(실제 RHEL/CentOS 6 · 커널 2.6.32 실행은 **미검증**). 어느 OS 에서 받든 상관없고, 받은 파일을 필요한 장비로 복사하면 된다.
 
 ```sh
 # 최신 릴리스: 가장 새 cub_volmap-v* 태그를 찾아 바이너리만 받는다
@@ -351,19 +354,19 @@ tar xzf cub_volmap-$V-linux-x86_64.tar.gz && cub_volmap-$V/cub_volmap --version
 | 항목 | 규칙 |
 |---|---|
 | 태그 | `cub_volmap-v<X.Y[.Z]>` (예 `cub_volmap-v0.7`). 태그의 버전이 `VOLMAP_VERSION` 으로 빌드에 전달되어 `--version` 에 표시된다 |
-| 산출물 | `cub_volmap` (바이너리 단독) 과 `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (바이너리, LICENSE, NOTICE, README.md, docs/usage.md, HEADER_SOURCE.txt), 각각 `.sha256` 동반 |
+| 산출물 | `cub_volmap` (바이너리 단독) 과 `cub_volmap-<X.Y>-linux-x86_64.tar.gz` (바이너리, LICENSE, NOTICE, `LICENSES/musl-COPYRIGHT`, `LICENSES/llvm-LICENSE.TXT`, README.md, docs/usage.md, HEADER_SOURCE.txt), 각각 `.sha256` 동반 |
 | 릴리스 노트 | `RELEASE_NOTES-<X.Y>.md` 자동 생성(설치 명령·내장 헤더 커밋·지원 범위·체크섬). **Changes** 절은 게시 전에 직접 적는다 |
-| 바이너리 요건 | `tools/build_musl.sh` 의 musl 정적 링크. `PT_INTERP` 없음, `NT_GNU_ABI_TAG` 없음(커널 하한 없음), x86-64 기본 ISA. 둘 중 하나라도 어긋나면 `release.sh` 가 실패한다 |
+| 바이너리 요건 | `tools/build_release.sh` 의 `clang + libc++/libc++abi/libunwind/compiler-rt + musl` 정적 링크. 링크 맵 GNU 런타임 0건, `.comment` GCC 흔적 0건, `PT_INTERP` 없음, `NT_GNU_ABI_TAG` 없음(커널 하한 없음), x86-64 기본 ISA. 하나라도 어긋나면 빌드가 실패한다 |
 
 ```sh
-sh tools/release.sh 0.7              # musl 정적 빌드 → --version/--help/정적·ABI 태그 확인 → strip → dist/ 에 바이너리·tar.gz·.sha256·노트
+sh tools/release.sh 0.7              # clang+LLVM+musl 정적 빌드 → --version/--help/정적·ABI·GNU 0건 확인 → dist/ 에 바이너리·tar.gz·.sha256·노트
 git tag -a cub_volmap-v0.7 -m "cub_volmap 0.7" && git push origin cub_volmap-v0.7
 sh tools/release.sh 0.7 --publish    # gh 인증 상태에서 초안(draft) 릴리스 생성. 워크플로가 대신 만들어도 된다
 ```
 
-`tools/build_musl.sh` 는 `x86_64-linux-musl-g++` 를 `$CXX`, `PATH`, `/opt/x86_64-linux-musl-cross` 순으로 찾고, 없으면 musl.cc 크로스 툴체인을 그 디렉터리에 내려받아 스크립트에 고정된 SHA-256 으로 검증한다. `sh tools/release.sh 0.7 --glibc` 는 호스트 `g++` 의 glibc 정적 빌드를 쓰는 개발용 경로다(커널 3.2 이상 필요, 릴리스에는 쓰지 않는다).
+`tools/build_release.sh` 는 공식 `musl 1.2.6` 및 `LLVM 22.1.8` 소스를 `${XDG_CACHE_HOME:-$HOME/.cache}/cub_volmap-toolchain` 에 내려받아 스크립트에 고정된 SHA-256 으로 검증하고, `clang`/`clang++` 으로 직접 빌드해 캐시한다(호스트 `/usr/local/musl`·glibc 미사용). `sh tools/release.sh 0.7 --glibc` 는 호스트 `g++` 의 glibc 정적 빌드를 쓰는 개발용 경로다(커널 3.2 이상 필요, 릴리스에는 쓰지 않는다).
 
-`tools/ci/cub_volmap-release.yml` 은 모노레포 루트 `.github/workflows/` 에 복사해 쓰는 GitHub Actions 워크플로다. 도구 디렉터리를 건드리는 PR 은 musl 빌드·`centos:6` 컨테이너 실행·CLI 스모크 검사를 하고, `cub_volmap-v*` 태그 푸시는 같은 검사 뒤 초안 릴리스를 만들며, `workflow_dispatch` 는 지정 버전을 패키징만 한다.
+`tools/ci/cub_volmap-release.yml` 은 모노레포 루트 `.github/workflows/` 에 복사해 쓰는 GitHub Actions 워크플로다. 도구 디렉터리를 건드리는 PR 은 고정된 `clang-22` 릴리스 빌드·`tools/check-build-warnings.sh`·`centos:6` 컨테이너 실행·CLI 스모크 검사를 하고, `cub_volmap-v*` 태그 푸시는 같은 검사 뒤 초안 릴리스를 만들며, `workflow_dispatch` 는 지정 버전을 패키징만 한다.
 
 ### 지원 CUBRID 버전
 

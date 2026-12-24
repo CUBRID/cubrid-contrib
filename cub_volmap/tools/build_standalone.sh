@@ -41,6 +41,13 @@ add_inc() {
     INC_Q=$(sh_quote "-I$1")
   fi
 }
+add_sysinc() {
+  if [ -n "$INC_Q" ]; then
+    INC_Q="$INC_Q $(sh_quote "-isystem") $(sh_quote "$1")"
+  else
+    INC_Q="$(sh_quote "-isystem") $(sh_quote "$1")"
+  fi
+}
 
 if [ -n "${SRC:-}" ]; then
   [ -d "$SRC" ] || { echo "build_standalone: SRC directory not found: $SRC" >&2; exit 1; }
@@ -77,11 +84,11 @@ if [ -n "${SRC:-}" ]; then
 else
   [ -f "$HDR_DIR/HEADER_SOURCE.txt" ] || { echo "build_standalone: missing $HDR_DIR/HEADER_SOURCE.txt" >&2; exit 1; }
   add_inc "$ROOT/src"
-  add_inc "$HDR_DIR/gen"
-  add_inc "$HDR_DIR/stub"
-  add_inc "$HDR_DIR/include"
+  add_sysinc "$HDR_DIR/gen"
+  add_sysinc "$HDR_DIR/stub"
+  add_sysinc "$HDR_DIR/include"
   for sub in base compat storage thread transaction; do
-    add_inc "$HDR_DIR/src/$sub"
+    add_sysinc "$HDR_DIR/src/$sub"
   done
 
   HDR_SHA=$(awk -F= '/^COMMIT_SHA=/{print $2; exit}' "$HDR_DIR/HEADER_SOURCE.txt")

@@ -67,7 +67,7 @@ namespace cub_volmap
 
       void fillPageBytes (Volume &vol, const FileRegistry &files, const RecordInspector &inspector,
 			  bool residencyOn, long pg, int hlSlot, int pageScrollBase, int pageTone,
-			  PanelGen gen = {});
+			  PanelGen gen = {}, const char *preReadPage = nullptr);
 
       void printRow (int row, bool scrollMarkerAtEnd = false) const;
 

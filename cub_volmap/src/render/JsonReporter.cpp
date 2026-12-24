@@ -92,6 +92,11 @@ namespace cub_volmap
 	    std::fprintf (fp, "null},\n");
 	  }
       }
+    else if (io_.hasServerIo ())
+      {
+	std::fprintf (fp, "  \"disk\": {\"device\": null, \"busy_pct\": null, \"mb_s\": null, \"server_mb_s\": %.1f},\n",
+		      io_.serverMbPerSec ());
+      }
     else
       {
 	std::fprintf (fp, "  \"disk\": null,\n");

@@ -59,7 +59,11 @@ namespace cub_volmap
       void writeInvalidate (int idx) noexcept;
       int writeCount () const noexcept { return static_cast<int> (write_->files.size ()); }
       bool writeIsFull () const noexcept { return write_->freeList.empty () && writeCount () >= kMaxFiles; }
-      FileEntry &writeAt (int idx) noexcept { return write_->files[static_cast<size_t> (idx)]; }
+      FileEntry &writeAt (int idx) noexcept
+      {
+	markDirty (idx);
+	return write_->files[static_cast<size_t> (idx)];
+      }
       const FileEntry &writeAt (int idx) const noexcept { return write_->files[static_cast<size_t> (idx)]; }
       int writeTrackerSelfIndex () const noexcept { return write_->trackerSelf; }
       void setWriteTrackerSelfIndex (int idx) noexcept { write_->trackerSelf = idx; }
@@ -68,11 +72,13 @@ namespace cub_volmap
       bool prepareShadow ();
       bool isShadowActive () const noexcept { return shadowActive_; }
       void copyShadowToRead ();
+      size_t lastCopyShadowBytes () const noexcept { return lastCopyShadowBytes_; }
       void commitShadow () noexcept;
       void useReadAsWrite () noexcept
       {
 	shadowActive_ = false;
 	write_ = &read_;
+	clearDirtyTracking ();
       }
 
     private:
@@ -90,16 +96,27 @@ namespace cub_volmap
 
       static size_t hashKey (INT16 volid, INT32 fileid) noexcept;
       static void ensureIndexAllocated (Table &t);
-      static void indexPut (Table &t, int k) noexcept;
+      static void indexPut (Table &t, int k, FileRegistry *track = nullptr) noexcept;
       static void rebuildIndex (Table &t) noexcept;
       static int findIn (const Table &t, INT16 volid, INT32 fileid) noexcept;
       static void copyWorkerEntry (FileEntry &dst, const FileEntry &src);
+      void markDirty (int idx) noexcept;
+      void markIndexSlotDirty (size_t slot) noexcept;
+      void clearDirtyTracking () noexcept;
 
       Table read_;
       Table shadow_;
       Table *write_ = &read_;
       bool shadowActive_ = false;
       bool quiet_ = false;
+
+      /* Incremental shadow dirty tracking (owned by Worker A when shadowActive_). */
+      std::vector<unsigned char> dirtyMarks_;
+      std::vector<int> dirtyIndices_;
+      std::vector<size_t> dirtyIndexSlots_;
+      bool indexRebuilt_ = false;
+      bool freeListDirty_ = false;
+      size_t lastCopyShadowBytes_ = 0;
   };
 } // namespace cub_volmap
 

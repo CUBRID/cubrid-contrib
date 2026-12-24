@@ -217,7 +217,11 @@ namespace cub_volmap
 	      }
 	    continue;
 	  }
-	if (r == p.pagePanel.rows () - 2)
+	if (p.loading)
+	  {
+	    BoxChrome::drawRow (x0, y, w, "\033[38;5;245mloading...\033[0m", p.asciiFrame);
+	  }
+	else if (r == p.pagePanel.rows () - 2)
 	  {
 	    char recSgr[24];
 	    p.pagePanel.recFg.formatSgr (recSgr, sizeof (recSgr));
@@ -324,7 +328,11 @@ namespace cub_volmap
       }
 
     char t1[96] = {};
-    if (sd.ovf)
+    if (p.loading)
+      {
+	std::snprintf (t1, sizeof (t1), "slots (loading...)");
+      }
+    else if (sd.ovf)
       {
 	if (base > 0)
 	  {
@@ -625,19 +633,36 @@ namespace cub_volmap
     const int x0 = OverlayLayout::placeX (p.scrCols, p.mapRight, w, p.leftSide, p.mapRows, p.scrRows);
     int y = (p.scrRows >= 7 + kOvMinTotal + 4) ? 7 : 4;
 
-    std::vector<char> iop (static_cast<size_t> (p.vol.ioPageSize ()));
-    const bool hasPage = (p.pg >= 0 && p.vol.readIoPage (static_cast<PAGEID> (p.pg), iop.data ()));
+    std::vector<char> iop;
+    bool hasPage = false;
     SlottedPageInfo sd;
-    if (hasPage)
+    if (p.loading)
       {
-	sd = p.inspector.probeSlotDir (p.vol, p.pg, iop.data ());
+	sd.alloc = true;
       }
     else
       {
-	sd.alloc = p.vol.isPageAllocated (p.pg);
-	if (sd.alloc && p.pg >= 0)
+	iop.resize (static_cast<size_t> (p.vol.ioPageSize ()));
+	if (p.preReadValid && p.preReadPage != nullptr)
 	  {
-	    sd.readFailed = true;
+	    std::memcpy (iop.data (), p.preReadPage, iop.size ());
+	    hasPage = true;
+	  }
+	else
+	  {
+	    hasPage = (p.pg >= 0 && p.vol.readIoPage (static_cast<PAGEID> (p.pg), iop.data ()));
+	  }
+	if (hasPage)
+	  {
+	    sd = p.inspector.probeSlotDir (p.vol, p.pg, iop.data ());
+	  }
+	else
+	  {
+	    sd.alloc = p.vol.isPageAllocated (p.pg);
+	    if (sd.alloc && p.pg >= 0)
+	      {
+		sd.readFailed = true;
+	      }
 	  }
       }
 

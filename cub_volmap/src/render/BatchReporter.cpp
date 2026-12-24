@@ -84,6 +84,10 @@ namespace cub_volmap
 	  }
 	std::fprintf (fp, "\n");
       }
+    else if (io_.hasServerIo ())
+      {
+	std::fprintf (fp, "  disk: unavailable; cub_server %.1f MB/s\n", io_.serverMbPerSec ());
+      }
   }
 
   void BatchReporter::printDiscovery (FILE *fp) const

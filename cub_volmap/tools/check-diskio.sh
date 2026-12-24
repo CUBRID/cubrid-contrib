@@ -179,6 +179,30 @@ int main ()
     {
       std::printf ("  SKIP  /proc/self/io unreadable for PID-change check\n");
     }
+
+  // 4. Overlayfs / missing block device (state == -1): server /proc/<pid>/io is still sampled independently.
+  if (FILE *iof = std::fopen ("/proc/self/io", "r"))
+    {
+      std::fclose (iof);
+      DiskIoMonitor dm3;
+      dm3.begin ("/nonexistent_overlay_path_volmap_test", getpid ());
+      CHECK (dm3.state () == -1);
+      CHECK (!dm3.hasSample ());
+      CHECK (!dm3.hasServerIo ());
+      usleep (60000);
+      dm3.sample (getpid ());
+      CHECK (dm3.state () == -1);
+      CHECK (!dm3.hasSample ());
+      CHECK (dm3.hasServerIo ());
+      usleep (60000);
+      dm3.sample (0);
+      CHECK (!dm3.hasServerIo ());
+      std::printf ("  ok  overlayfs/unavailable device (state=-1): /proc/<pid>/io sampled independently\n");
+    }
+  else
+    {
+      std::printf ("  SKIP  /proc/self/io unreadable for overlayfs server I/O check\n");
+    }
   return 0;
 }
 EOF

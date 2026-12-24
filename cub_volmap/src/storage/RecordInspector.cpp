@@ -29,7 +29,8 @@ namespace cub_volmap
   namespace
   {
     constexpr long kChainMaxPages = 8192;
-    constexpr int kOvfScanMaxPages = 512;
+    constexpr int kOvfScanMaxPages = 64;
+    constexpr long kOvfScanMaxElapsedMs = 10;
     constexpr int kOvfMaxChainHops = 4096;
     constexpr int kOvfOwnerProbeLimit = 256;
     constexpr long kChainMaxElapsedMs = 250;
@@ -733,6 +734,8 @@ namespace cub_volmap
       }
 
     int scanned = 0;
+    struct timespec t0{};
+    clock_gettime (CLOCK_MONOTONIC, &t0);
     char hdr[128];
     for (int vi = 0; vi < vols_.count () && ovfCache_.complete; vi++)
       {
@@ -760,6 +763,17 @@ namespace cub_volmap
 		  {
 		    ovfCache_.complete = false;
 		    break;
+		  }
+		if (scanned > 0 && (scanned & 7) == 0)
+		  {
+		    struct timespec tn{};
+		    clock_gettime (CLOCK_MONOTONIC, &tn);
+		    const long elapsedMs = (tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000;
+		    if (elapsedMs >= kOvfScanMaxElapsedMs)
+		      {
+			ovfCache_.complete = false;
+			break;
+		      }
 		  }
 		scanned++;
 		const long p = s * kSectNPages + b;
@@ -1253,16 +1267,23 @@ namespace cub_volmap
       }
   }
 
-  void RecordInspector::peekPage (Volume &vol, long pageid, std::string &summaryOut, bool &isFtabOut)
+  void RecordInspector::peekPage (Volume &vol, long pageid, std::string &summaryOut, bool &isFtabOut,
+				  const char *preReadPage)
   {
     summaryOut.clear ();
     isFtabOut = false;
-    std::vector<char> iopage (static_cast<size_t> (vol.ioPageSize ()));
-    if (!vol.readIoPage (static_cast<PAGEID> (pageid), iopage.data ()))
+    std::vector<char> iopage;
+    const char *pageData = preReadPage;
+    if (pageData == nullptr)
       {
-	return;
+	iopage.resize (static_cast<size_t> (vol.ioPageSize ()));
+	if (!vol.readIoPage (static_cast<PAGEID> (pageid), iopage.data ()))
+	  {
+	    return;
+	  }
+	pageData = iopage.data ();
       }
-    const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (iopage.data ());
+    const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (pageData);
     if (pr->pageid != static_cast<PAGEID> (pageid) || pr->volid != vol.volId ())
       {
 	return;
@@ -1278,7 +1299,7 @@ namespace cub_volmap
       }
     else if (pr->ptype == PAGE_OVERFLOW)
       {
-	const OvfPageInfo ovf = inspectOvfPage (vol, pageid, iopage.data (), false);
+	const OvfPageInfo ovf = inspectOvfPage (vol, pageid, pageData, false);
 	if (ovf.valid)
 	  {
 	    char buf[96];
@@ -1301,7 +1322,7 @@ namespace cub_volmap
       }
     else if (isSlottedDataPage (pr->ptype))
       {
-	const auto *sp = reinterpret_cast<const SPAGE_HEADER *> (iopage.data () + userAreaOffset ());
+	const auto *sp = reinterpret_cast<const SPAGE_HEADER *> (pageData + userAreaOffset ());
 	if (sp->num_slots >= 0 && sp->num_slots <= vol.userSize () / static_cast<int> (sizeof (SPAGE_SLOT)))
 	  {
 	    char buf[80];
@@ -1324,26 +1345,33 @@ namespace cub_volmap
       }
   }
 
-  std::string RecordInspector::describeVolumeHeader (Volume &vol)
+  std::string RecordInspector::describeVolumeHeader (Volume &vol, const char *preReadPage)
   {
-    std::vector<char> iopage (static_cast<size_t> (vol.ioPageSize ()));
-    if (!vol.readIoPage (0, iopage.data ()))
+    std::vector<char> iopage;
+    const char *pageData = preReadPage;
+    const size_t pageSize = static_cast<size_t> (vol.ioPageSize ());
+    if (pageData == nullptr)
       {
-	return "volume header p0: read failed";
+	iopage.resize (pageSize);
+	if (!vol.readIoPage (0, iopage.data ()))
+	  {
+	    return "volume header p0: read failed";
+	  }
+	pageData = iopage.data ();
       }
     const size_t magicLen = std::strlen (CUBRID_MAGIC_DATABASE_VOLUME);
     int hdrOff = userAreaOffset ();
-    if (static_cast<size_t> (hdrOff) + sizeof (DISK_VOLUME_HEADER) <= iopage.size ()
-	&& std::strncmp (iopage.data () + hdrOff + offsetof (DISK_VOLUME_HEADER, magic), CUBRID_MAGIC_DATABASE_VOLUME,
+    if (static_cast<size_t> (hdrOff) + sizeof (DISK_VOLUME_HEADER) <= pageSize
+	&& std::strncmp (pageData + hdrOff + offsetof (DISK_VOLUME_HEADER, magic), CUBRID_MAGIC_DATABASE_VOLUME,
 			 magicLen)
 	   != 0
-	&& std::strncmp (iopage.data () + 16 + offsetof (DISK_VOLUME_HEADER, magic), CUBRID_MAGIC_DATABASE_VOLUME,
+	&& std::strncmp (pageData + 16 + offsetof (DISK_VOLUME_HEADER, magic), CUBRID_MAGIC_DATABASE_VOLUME,
 			 magicLen)
 	   == 0)
       {
 	hdrOff = 16;
       }
-    const char *base = iopage.data () + hdrOff;
+    const char *base = pageData + hdrOff;
     const auto *vhdr = reinterpret_cast<const DISK_VOLUME_HEADER *> (base);
     char ts[32] = "?";
     const time_t t = static_cast<time_t> (vhdr->db_creation);
@@ -1411,15 +1439,23 @@ namespace cub_volmap
     return out;
   }
 
-  std::string RecordInspector::describeSlot (Volume &vol, long page, long slotid)
+  std::string RecordInspector::describeSlot (Volume &vol, long page, long slotid, const char *preReadPage)
   {
     char out[256];
-    std::vector<char> iopage (static_cast<size_t> (vol.ioPageSize ()));
-    if (!vol.readIoPage (static_cast<PAGEID> (page), iopage.data ()))
+    std::vector<char> iopage;
+    if (preReadPage != nullptr)
       {
-	std::snprintf (out, sizeof (out), "vol %d \xe2\x80\xba page %ld \xe2\x80\xba read failed",
-		       static_cast<int> (vol.volId ()), page);
-	return out;
+	iopage.assign (preReadPage, preReadPage + static_cast<size_t> (vol.ioPageSize ()));
+      }
+    else
+      {
+	iopage.resize (static_cast<size_t> (vol.ioPageSize ()));
+	if (!vol.readIoPage (static_cast<PAGEID> (page), iopage.data ()))
+	  {
+	    std::snprintf (out, sizeof (out), "vol %d \xe2\x80\xba page %ld \xe2\x80\xba read failed",
+			   static_cast<int> (vol.volId ()), page);
+	    return out;
+	  }
       }
     const int prv = userAreaOffset ();
     const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (iopage.data ());
@@ -1542,15 +1578,23 @@ namespace cub_volmap
     return out;
   }
 
-  std::string RecordInspector::describeSlotShort (Volume &vol, long page, long slotid)
+  std::string RecordInspector::describeSlotShort (Volume &vol, long page, long slotid, const char *preReadPage)
   {
     char out[256];
     std::snprintf (out, sizeof (out), "OID %d|%ld|%ld", static_cast<int> (vol.volId ()), page, slotid);
-    std::vector<char> iopage (static_cast<size_t> (vol.ioPageSize ()));
-    if (!vol.readIoPage (static_cast<PAGEID> (page), iopage.data ()))
+    std::vector<char> iopage;
+    if (preReadPage != nullptr)
       {
-	std::snprintf (out, sizeof (out), "OID %d|%ld|%ld\nread failed", static_cast<int> (vol.volId ()), page, slotid);
-	return out;
+	iopage.assign (preReadPage, preReadPage + static_cast<size_t> (vol.ioPageSize ()));
+      }
+    else
+      {
+	iopage.resize (static_cast<size_t> (vol.ioPageSize ()));
+	if (!vol.readIoPage (static_cast<PAGEID> (page), iopage.data ()))
+	  {
+	    std::snprintf (out, sizeof (out), "OID %d|%ld|%ld\nread failed", static_cast<int> (vol.volId ()), page, slotid);
+	    return out;
+	  }
       }
     const int prv = userAreaOffset ();
     const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (iopage.data ());
@@ -1652,7 +1696,7 @@ namespace cub_volmap
   std::string RecordInspector::describeCell (Volume &vol, long perPages, char state, int owner, long p0,
 					     long allocPages, const BufferPoolSnapshot &bufmap, bool langKo,
 					     int scanPct, unsigned refreshGen, bool ascii, int trackerState,
-					     long sweepLeft)
+					     long sweepLeft, const char *preReadPage)
   {
     auto loc = [langKo] (const char *en, const char *ko) { return langKo ? ko : en; };
     char crumb[128];
@@ -1726,7 +1770,7 @@ namespace cub_volmap
 
 	std::string peek;
 	bool isFtab = false;
-	peekPage (vol, p0, peek, isFtab);
+	peekPage (vol, p0, peek, isFtab, (perPages == 1) ? preReadPage : nullptr);
 	char cellinfo[64] = "";
 	if (allocPages < perPages)
 	  {

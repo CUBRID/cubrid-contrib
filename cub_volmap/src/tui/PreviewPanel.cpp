@@ -483,7 +483,7 @@ namespace cub_volmap
   void
   PreviewPanel::fillPageBytes (Volume &vol, const FileRegistry &files, const RecordInspector &inspector,
                                bool residencyOn, long pg, int hlSlot, int pageScrollBase, int pageTone,
-                               PanelGen gen)
+                               PanelGen gen, const char *preReadPage)
   {
     const bool resAvail = residencyOn && vol.residency ().available ();
     const unsigned resGen = vol.residencyGen ();
@@ -511,19 +511,25 @@ namespace cub_volmap
     mismatchVolId = -1;
     mismatchPageId = -1;
 
-    std::vector<char> iopage (static_cast<size_t> (vol.ioPageSize ()));
-    if (!vol.readIoPage (static_cast<PAGEID> (pg), iopage.data ()))
+    std::vector<char> iopage;
+    const char *pageData = preReadPage;
+    if (pageData == nullptr)
       {
-	invalidateCache ();
-	pageKind = PageViewKind::ReadFailed;
-	bytesPerCell = 0;
-	return;
+	iopage.resize (static_cast<size_t> (vol.ioPageSize ()));
+	if (!vol.readIoPage (static_cast<PAGEID> (pg), iopage.data ()))
+	  {
+	    invalidateCache ();
+	    pageKind = PageViewKind::ReadFailed;
+	    bytesPerCell = 0;
+	    return;
+	  }
+	pageData = iopage.data ();
       }
 
     long del = 0, dead = 0;
     int perCell = 0;
     const int grows = (rows_ > 2) ? (rows_ - 2) : 1;
-    if (!buildPageByteGrid (vol, files, inspector, residencyOn, iopage.data (), pg, hlSlot, 0, grows, pageScrollBase,
+    if (!buildPageByteGrid (vol, files, inspector, residencyOn, pageData, pg, hlSlot, 0, grows, pageScrollBase,
                             pageTone, del, dead, perCell))
       {
 	const PageViewKind failedKind = pageKind;

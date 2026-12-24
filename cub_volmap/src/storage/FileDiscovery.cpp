@@ -466,6 +466,10 @@ namespace cub_volmap
 	bool same = true;
 	for (size_t k = 0; k < trkPages_.size () && same; k++)
 	  {
+	    if (isStopped ())
+	      {
+		return -1;
+	      }
 	    Volume *vol = vols_.findByVolId (trkPages_[k].volid);
 	    FILEIO_PAGE_RESERVED pr;
 	    same = (vol != nullptr
@@ -493,6 +497,7 @@ namespace cub_volmap
     VPID cur = first;
     int registered = 0;
     bool sawSkippedItem = false;
+    bool tdeTracker = false;
     std::vector<VPID> seen;
 
     for (int guard = 0; guard < 4096 && !VPID_ISNULL (&cur); guard++)
@@ -507,14 +512,27 @@ namespace cub_volmap
 	    break;
 	  }
 	const auto *pr = reinterpret_cast<const FILEIO_PAGE_RESERVED *> (page.data ());
+	if ((pr->pflag & 0x3) != 0)
+	  {
+	    tdeTracker = true;
+	    break;
+	  }
 	const auto *extdata = reinterpret_cast<const FILE_EXTENSIBLE_DATA *> (page.data () + prv);
 	const int alignedHdr = static_cast<int> (DB_ALIGN (sizeof (FILE_EXTENSIBLE_DATA), MAX_ALIGNMENT));
 	const char *items = reinterpret_cast<const char *> (extdata) + alignedHdr;
+	const int userLim = prv + vol->userSize ();
 	if (pr->ptype != PAGE_FTAB || pr->pageid != cur.pageid || pr->volid != vol->volId ()
 	    || extdata->size_of_item != static_cast<int> (sizeof (TrackItem)) || extdata->n_items < 0
-	    || prv + alignedHdr + extdata->n_items * static_cast<int> (sizeof (TrackItem)) > vol->ioPageSize ())
+	    || prv + alignedHdr > userLim)
 	  {
 	    break;
+	  }
+	const int maxItems = (userLim - prv - alignedHdr) / static_cast<int> (sizeof (TrackItem));
+	int itemCount = extdata->n_items;
+	if (itemCount > maxItems)
+	  {
+	    itemCount = maxItems;
+	    sawSkippedItem = true;
 	  }
 
 	bool cycle = false;
@@ -537,9 +555,9 @@ namespace cub_volmap
 	trkPages_.push_back (cur);
 	trkLsa_.push_back (lsa);
 
-	for (int i = 0; i < extdata->n_items; i++)
+	for (int i = 0; i < itemCount; i++)
 	  {
-	    if ((i & 63) == 0 && isStopped ())
+	    if (isStopped ())
 	      {
 		return -1;
 	      }
@@ -583,6 +601,10 @@ namespace cub_volmap
       {
 	for (int k = 0; k < files_.writeCount (); k++)
 	  {
+	    if ((k & 63) == 0 && isStopped ())
+	      {
+		return -1;
+	      }
 	    FileEntry &fe = files_.writeAt (k);
 	    if (!fe.isTombstone () && fe.trkSeen != trkGen_ && k != files_.writeTrackerSelfIndex ())
 	      {
@@ -604,8 +626,9 @@ namespace cub_volmap
 	 * never keep a truncated prefix as a valid tracker state. */
 	trkPages_.clear ();
 	trkLsa_.clear ();
-	whyOut = seen.empty () ? "first tracker page is not a tracker page"
-			       : "tracker chain incomplete (torn page or read error)";
+	whyOut = tdeTracker ? "tracker page is TDE encrypted (cannot read)"
+			    : (seen.empty () ? "first tracker page is not a tracker page"
+					     : "tracker chain incomplete (torn page or read error)");
 	return -1;
       }
 
@@ -1272,7 +1295,14 @@ namespace cub_volmap
 		const int ow = w.owner[static_cast<size_t> (s)];
 		if (ow >= 0 && (ow >= curFiles || files_.writeAt (ow).isTombstone ()))
 		  {
-		    w.owner[static_cast<size_t> (s)] = -1;
+		    const size_t sid = static_cast<size_t> (s);
+		    w.owner[sid] = -1;
+		    w.alloc[sid] = 0;
+		    w.pagebm[sid] = 0;
+		    if (sid < w.ownerUnverified.size ())
+		      {
+			w.ownerUnverified[sid] = 0;
+		      }
 		  }
 	      }
 	  }
@@ -1553,7 +1583,14 @@ namespace cub_volmap
 		const int ow = w.owner[static_cast<size_t> (s)];
 		if (ow >= 0 && ow < existingCount && clearedOwners[static_cast<size_t> (ow)] != 0)
 		  {
-		    w.owner[static_cast<size_t> (s)] = -1;
+		    const size_t sid = static_cast<size_t> (s);
+		    w.owner[sid] = -1;
+		    w.alloc[sid] = 0;
+		    w.pagebm[sid] = 0;
+		    if (sid < w.ownerUnverified.size ())
+		      {
+			w.ownerUnverified[sid] = 0;
+		      }
 		  }
 	      }
 	  }

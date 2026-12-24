@@ -124,13 +124,15 @@ namespace cub_volmap
       void invalidateOvfCache () noexcept;
       void countPageDeadStats (const Volume &vol, const char *iopage, long &delOut, long &deadOut) const;
 
-      void peekPage (Volume &vol, long pageid, std::string &summaryOut, bool &isFtabOut);
-      std::string describeVolumeHeader (Volume &vol);
-      std::string describeSlot (Volume &vol, long page, long slotid);
-      std::string describeSlotShort (Volume &vol, long page, long slotid);
+      void peekPage (Volume &vol, long pageid, std::string &summaryOut, bool &isFtabOut,
+		     const char *preReadPage = nullptr);
+      std::string describeVolumeHeader (Volume &vol, const char *preReadPage = nullptr);
+      std::string describeSlot (Volume &vol, long page, long slotid, const char *preReadPage = nullptr);
+      std::string describeSlotShort (Volume &vol, long page, long slotid, const char *preReadPage = nullptr);
       std::string describeCell (Volume &vol, long perPages, char state, int owner, long p0, long allocPages,
 				const BufferPoolSnapshot &bufmap, bool langKo, int scanPct, unsigned refreshGen,
-				bool ascii = false, int trackerState = 1, long sweepLeft = 0);
+				bool ascii = false, int trackerState = 1, long sweepLeft = 0,
+				const char *preReadPage = nullptr);
 
       ChainWalkResult walkLogicalHeapChain (FileEntry &heapFile, Volume &displayVol);
 

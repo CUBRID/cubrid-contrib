@@ -166,17 +166,25 @@ namespace cub_volmap
     return "media type unknown";
   }
 
-  void DiskIoMonitor::clearMetrics () noexcept
+  void DiskIoMonitor::clearDiskMetrics () noexcept
   {
     hasDelta_ = false;
     lastTime_ = {0, 0};
     utilPct_ = 0.0;
     queue_ = 0.0;
     mbS_ = 0.0;
+    busy_.store (false, std::memory_order_relaxed);
+  }
+
+  void DiskIoMonitor::clearServerMetrics () noexcept
+  {
     srvOk_ = 0;
     srvHasDelta_ = false;
+    srvLastTime_ = {0, 0};
+    srvPid_ = 0;
+    srvRd_ = 0;
+    srvWr_ = 0;
     srvMbS_ = 0.0;
-    busy_.store (false, std::memory_order_relaxed);
   }
 
   bool DiskIoMonitor::readDiskstatsRow (int majorN, int minorN, std::string &nameOut, unsigned long long &rdSect,
@@ -224,135 +232,161 @@ namespace cub_volmap
   void DiskIoMonitor::begin (const std::string &vol0Path, pid_t serverPid)
   {
     state_ = 0;
-    srvPid_ = 0;
-    clearMetrics ();
+    clearDiskMetrics ();
+    clearServerMetrics ();
     srvOk_ = -1;
 
     if (vol0Path.empty () || !resolveBlockDevice (vol0Path.c_str (), majorN_, minorN_))
       {
 	state_ = -1;
+	sampleServerIo (serverPid);
 	return;
       }
     state_ = 1;
     sample (serverPid);
   }
 
-  void DiskIoMonitor::sample (pid_t serverPid)
+  void DiskIoMonitor::sampleServerIo (pid_t serverPid)
   {
-    if (state_ != 1)
-      {
-	return;
-      }
-    unsigned long long rd = 0, wr = 0, ticks = 0, q = 0;
-    int readErr = 0;
-    if (!readDiskstatsRow (majorN_, minorN_, dev_, rd, wr, ticks, q, readErr))
-      {
-	clearMetrics ();
-	const bool transient = (readErr == EINTR || readErr == EMFILE || readErr == ENFILE
-				|| readErr == ENOMEM || readErr == EAGAIN);
-	if (!transient)
-	  {
-	    state_ = -1;
-	  }
-	return;
-      }
-    struct timespec now;
-    clock_gettime (CLOCK_MONOTONIC, &now);
-    double ms = 0.0;
-    if (lastTime_.tv_sec != 0)
-      {
-	ms = (now.tv_sec - lastTime_.tv_sec) * 1000.0 + (now.tv_nsec - lastTime_.tv_nsec) / 1e6;
-	if (ms >= 50.0)
-	  {
-	    hasDelta_ = true;
-	    utilPct_ = 100.0 * static_cast<double> (static_cast<UINT32> (ticks - ioTicks_)) / ms;
-	    if (utilPct_ > 100.0)
-	      {
-		utilPct_ = 100.0;
-	      }
-	    queue_ = static_cast<double> (static_cast<UINT32> (q - inQueue_)) / ms;
-	    const unsigned long long drd = (rd >= rdSect_) ? (rd - rdSect_) : 0ULL;
-	    const unsigned long long dwr = (wr >= wrSect_) ? (wr - wrSect_) : 0ULL;
-	    mbS_ = (static_cast<double> (drd) + static_cast<double> (dwr)) * 512.0 / (ms / 1000.0) / 1e6;
-	    busy_.store (utilPct_ >= kIoBusyPct, std::memory_order_relaxed);
-	  }
-	else
-	  {
-	    return;
-	  }
-      }
-    lastTime_ = now;
-    ioTicks_ = ticks;
-    inQueue_ = q;
-    rdSect_ = rd;
-    wrSect_ = wr;
-
     if (serverPid <= 0)
       {
-	srvOk_ = 0;
-	srvHasDelta_ = false;
-	srvPid_ = 0;
-	srvMbS_ = 0.0;
+	clearServerMetrics ();
 	return;
       }
     if (serverPid != srvPid_)
       {
 	srvOk_ = 0;
 	srvHasDelta_ = false;
+	srvLastTime_ = {0, 0};
 	srvPid_ = serverPid;
 	srvMbS_ = 0.0;
       }
-    {
-      char path[64], line[128];
-      std::snprintf (path, sizeof (path), "/proc/%ld/io", static_cast<long> (serverPid));
-      FILE *f = std::fopen (path, "r");
-      unsigned long long srd = 0, swr = 0;
-      int got = 0;
-      if (f != nullptr)
-	{
-	  while (std::fgets (line, sizeof (line), f) != nullptr)
-	    {
-	      got += (std::sscanf (line, "read_bytes: %llu", &srd) == 1) ? 1 : 0;
-	      got += (std::sscanf (line, "write_bytes: %llu", &swr) == 1) ? 1 : 0;
-	    }
-	  std::fclose (f);
-	}
-      if (got == 2)
-	{
-	  if (srvOk_ == 1 && ms >= 50.0)
-	    {
-	      const unsigned long long dsrd = (srd >= srvRd_) ? (srd - srvRd_) : 0ULL;
-	      const unsigned long long dswr = (swr >= srvWr_) ? (swr - srvWr_) : 0ULL;
-	      srvMbS_ = (static_cast<double> (dsrd) + static_cast<double> (dswr)) / (ms / 1000.0) / 1e6;
-	      srvHasDelta_ = true;
-	    }
-	  srvRd_ = srd;
-	  srvWr_ = swr;
-	  srvOk_ = 1;
-	}
-      else
-	{
-	  srvOk_ = 0;
-	  srvHasDelta_ = false;
-	  srvMbS_ = 0.0;
-	}
-    }
+
+    struct timespec now;
+    clock_gettime (CLOCK_MONOTONIC, &now);
+    double ms = 0.0;
+    if (srvLastTime_.tv_sec != 0)
+      {
+	ms = (now.tv_sec - srvLastTime_.tv_sec) * 1000.0 + (now.tv_nsec - srvLastTime_.tv_nsec) / 1e6;
+	if (ms < 50.0)
+	  {
+	    return;
+	  }
+      }
+
+    char path[64], line[128];
+    std::snprintf (path, sizeof (path), "/proc/%ld/io", static_cast<long> (serverPid));
+    FILE *f = std::fopen (path, "r");
+    unsigned long long srd = 0, swr = 0;
+    int got = 0;
+    if (f != nullptr)
+      {
+	while (std::fgets (line, sizeof (line), f) != nullptr)
+	  {
+	    got += (std::sscanf (line, "read_bytes: %llu", &srd) == 1) ? 1 : 0;
+	    got += (std::sscanf (line, "write_bytes: %llu", &swr) == 1) ? 1 : 0;
+	  }
+	std::fclose (f);
+      }
+    if (got == 2)
+      {
+	if (srvOk_ == 1 && ms >= 50.0)
+	  {
+	    const unsigned long long dsrd = (srd >= srvRd_) ? (srd - srvRd_) : 0ULL;
+	    const unsigned long long dswr = (swr >= srvWr_) ? (swr - srvWr_) : 0ULL;
+	    srvMbS_ = (static_cast<double> (dsrd) + static_cast<double> (dswr)) / (ms / 1000.0) / 1e6;
+	    srvHasDelta_ = true;
+	  }
+	srvRd_ = srd;
+	srvWr_ = swr;
+	srvLastTime_ = now;
+	srvOk_ = 1;
+      }
+    else
+      {
+	srvOk_ = 0;
+	srvHasDelta_ = false;
+	srvLastTime_ = {0, 0};
+	srvMbS_ = 0.0;
+      }
+  }
+
+  void DiskIoMonitor::sample (pid_t serverPid)
+  {
+    if (state_ == 1)
+      {
+	unsigned long long rd = 0, wr = 0, ticks = 0, q = 0;
+	int readErr = 0;
+	if (!readDiskstatsRow (majorN_, minorN_, dev_, rd, wr, ticks, q, readErr))
+	  {
+	    clearDiskMetrics ();
+	    const bool transient = (readErr == EINTR || readErr == EMFILE || readErr == ENFILE
+				    || readErr == ENOMEM || readErr == EAGAIN);
+	    if (!transient)
+	      {
+		state_ = -1;
+	      }
+	  }
+	else
+	  {
+	    struct timespec now;
+	    clock_gettime (CLOCK_MONOTONIC, &now);
+	    double ms = 0.0;
+	    bool accept = true;
+	    if (lastTime_.tv_sec != 0)
+	      {
+		ms = (now.tv_sec - lastTime_.tv_sec) * 1000.0 + (now.tv_nsec - lastTime_.tv_nsec) / 1e6;
+		if (ms >= 50.0)
+		  {
+		    hasDelta_ = true;
+		    utilPct_ = 100.0 * static_cast<double> (static_cast<UINT32> (ticks - ioTicks_)) / ms;
+		    if (utilPct_ > 100.0)
+		      {
+			utilPct_ = 100.0;
+		      }
+		    queue_ = static_cast<double> (static_cast<UINT32> (q - inQueue_)) / ms;
+		    const unsigned long long drd = (rd >= rdSect_) ? (rd - rdSect_) : 0ULL;
+		    const unsigned long long dwr = (wr >= wrSect_) ? (wr - wrSect_) : 0ULL;
+		    mbS_ = (static_cast<double> (drd) + static_cast<double> (dwr)) * 512.0 / (ms / 1000.0) / 1e6;
+		    busy_.store (utilPct_ >= kIoBusyPct, std::memory_order_relaxed);
+		  }
+		else
+		  {
+		    accept = false;
+		  }
+	      }
+	    if (accept)
+	      {
+		lastTime_ = now;
+		ioTicks_ = ticks;
+		inQueue_ = q;
+		rdSect_ = rd;
+		wrSect_ = wr;
+	      }
+	  }
+      }
+
+    /* Sample /proc/<pid>/io independently so overlayfs / missing diskstats still reports server I/O. */
+    sampleServerIo (serverPid);
   }
 
   void DiskIoMonitor::finishBatchWindow (pid_t serverPid)
   {
-    if (state_ != 1 || lastTime_.tv_sec == 0)
+    const bool hasDiskBase = (state_ == 1 && lastTime_.tv_sec != 0);
+    const bool hasSrvBase = (srvOk_ == 1 && srvLastTime_.tv_sec != 0);
+    if (!hasDiskBase && !hasSrvBase)
       {
 	return;
       }
-    if (utilPct_ > 0.0 || mbS_ > 0.0)
+    if (utilPct_ > 0.0 || mbS_ > 0.0 || srvMbS_ > 0.0)
       {
 	sample (serverPid);
 	return;
       }
+    const struct timespec ref = hasDiskBase ? lastTime_ : srvLastTime_;
     struct timespec now;
     clock_gettime (CLOCK_MONOTONIC, &now);
-    const double ms = (now.tv_sec - lastTime_.tv_sec) * 1000.0 + (now.tv_nsec - lastTime_.tv_nsec) / 1e6;
+    const double ms = (now.tv_sec - ref.tv_sec) * 1000.0 + (now.tv_nsec - ref.tv_nsec) / 1e6;
     if (ms < 200.0)
       {
 	struct timespec ts;

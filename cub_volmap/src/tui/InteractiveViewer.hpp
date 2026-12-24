@@ -229,6 +229,10 @@ namespace cub_volmap
 
       bool panelOn_ = false;
       bool fileViewOn_ = false;
+      bool ovLoading_ = false;
+      bool ovPageBufValid_ = false;
+      std::vector<char> ovPageBuf_;
+      bool skipRedrawOnce_ = false;
       int fvSel_ = 0;
       int fvLastCc_ = -1;
       long fvSyncPg_ = -1;

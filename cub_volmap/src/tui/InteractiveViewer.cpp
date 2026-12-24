@@ -396,6 +396,8 @@ namespace cub_volmap
 	}
     }
 
+    ovLoading_ = false;
+    ovPageBufValid_ = false;
     if (workers.warmSector (vi_, sect))
       {
 	sectGrid_.w = std::max (1, sectPanel_.width ());
@@ -440,8 +442,10 @@ namespace cub_volmap
 
 	if (ovPgOut >= 0 && vol.isPageAllocated (ovPgOut))
 	  {
+	    ovPageBuf_.resize (static_cast<size_t> (vol.ioPageSize ()));
+	    ovPageBufValid_ = vol.readIoPage (static_cast<PAGEID> (ovPgOut), ovPageBuf_.data ());
 	    pagePanel_.fillPageBytes (vol, files_, inspector_, opts_.residency, ovPgOut, -1, pageGrid_.base, pselTone,
-	                              panelGen);
+	                              panelGen, ovPageBufValid_ ? ovPageBuf_.data () : nullptr);
 	    if (pageChanged && pagePanel_.isOvfPage && pagePanel_.ovfChunkIndex >= 0)
 	      {
 		ovSlot_ = pagePanel_.ovfChunkIndex;
@@ -451,6 +455,11 @@ namespace cub_volmap
 	  {
 	    pagePanel_.clear ();
 	  }
+      }
+    else
+      {
+	ovLoading_ = true;
+	pagePanel_.clear ();
       }
 
     if (ovFocus_ == 2)
@@ -593,6 +602,10 @@ namespace cub_volmap
 	else
 	  {
 	    scanmsg += std::string ("  \033[33mserver: ") + sst + "\033[0;1m";
+	  }
+	if (!proc_.snapshot ().util.empty () && proc_.holdReason (hr))
+	  {
+	    scanmsg += "  \033[33m" + hr + "\033[0;1m";
 	  }
 	if (io_.isBusy ())
 	  {
@@ -921,12 +934,20 @@ namespace cub_volmap
 	? static_cast<int> (100 * discovery_.scanProbed () / discovery_.scanTotal ())
 	: 0;
 
+    if (ovLoading_)
+      {
+	ovHeap_ = loc ("loading...", "\xec\x9d\xbd\xeb\x8a\x94 \xec\xa4\x91...");
+	ovLive_ = ovHeap_;
+	return;
+      }
+
+    const char *prePage = ovPageBufValid_ ? ovPageBuf_.data () : nullptr;
     if (ovPg >= 0 && ovFocus_ > 0)
       {
 	if (ovFocus_ == 3)
 	  {
-	    ovinfo = inspector_.describeSlot (vol, ovPg, ovSlot_);
-	    ovshort = inspector_.describeSlotShort (vol, ovPg, ovSlot_);
+	    ovinfo = inspector_.describeSlot (vol, ovPg, ovSlot_, prePage);
+	    ovshort = inspector_.describeSlotShort (vol, ovPg, ovSlot_, prePage);
 	  }
 	  else if (ovFocus_ == 2)
 	  {
@@ -1028,7 +1049,7 @@ namespace cub_volmap
 	  }
 	else if (ovPg == 0)
 	  {
-	    ovinfo = inspector_.describeVolumeHeader (vol);
+	    ovinfo = inspector_.describeVolumeHeader (vol, prePage);
 	    ovshort = ovinfo;
 	  }
 	else
@@ -1039,7 +1060,7 @@ namespace cub_volmap
 			     : (vol.stabOutOfRange () ? '?' : (vol.read ().stab[static_cast<size_t> (sect1)] ? '_' : '.'));
 	    ovinfo = inspector_.describeCell (vol, 1, st1, ow1, ovPg, 1, bufmap_, langKo_, scanPct,
 	                                      refreshGen_.load (std::memory_order_relaxed), asciiFrame_,
-	                                      discovery_.trackerState (), discovery_.sweepLeft ());
+	                                      discovery_.trackerState (), discovery_.sweepLeft (), prePage);
 
 	    int usern = 0, ftabn = 0, tden = 0;
 	    const int panelCells = sectPanel_.width () * sectPanel_.rows ();
@@ -1736,6 +1757,11 @@ namespace cub_volmap
 	handleBareEscape ();
 	return true;
       }
+    if (seq[0] == '[' && seq[1] == '<' && seq[n - 1] == 'm')
+      {
+	skipRedrawOnce_ = true;
+	return true;
+      }
     if (seq[0] == '[' && seq[1] == '<' && seq[n - 1] == 'M')
       {
 	return handleMouseEscape (reinterpret_cast<const char *> (seq), vol, workers, term, ovPg);
@@ -1912,10 +1938,11 @@ namespace cub_volmap
     const bool gate = isHoldGateActive ();
     const bool wasHold = hold_.load (std::memory_order_relaxed);
     const std::string prevState = proc_.serverStateName ();
+    const std::string prevUtil = proc_.snapshot ().util;
+    proc_.scan (opts_.dbName, vols_.vinfPath (), vols_.logInfo ().release, vols_.activeLogPath ());
     bool newHold = false;
     if (gate)
       {
-	proc_.scan (opts_.dbName, vols_.vinfPath (), vols_.logInfo ().release, vols_.activeLogPath ());
 	std::string hr;
 	const bool h = proc_.holdReason (hr);
 	if (!h)
@@ -1934,7 +1961,7 @@ namespace cub_volmap
       {
 	workers.wakeWorkerA ();
       }
-    if (wasHold != newHold || prevState != proc_.serverStateName ())
+    if (wasHold != newHold || prevState != proc_.serverStateName () || prevUtil != proc_.snapshot ().util)
       {
 	forceFull_ = true;
       }
@@ -2506,6 +2533,10 @@ namespace cub_volmap
 	    best = ms;
 	  }
       }
+    if (panelOn_ && ovLoading_ && (best < 0 || best > 25))
+      {
+	best = 25;
+      }
     plan.timeoutMs = best;
     return plan;
   }
@@ -2519,10 +2550,11 @@ namespace cub_volmap
     const bool wasHold = hold_.load (std::memory_order_relaxed);
     const bool wasBusy = io_.isBusy ();
     const std::string prevSrv = proc_.serverStateName ();
+    const std::string prevUtil = proc_.snapshot ().util;
+    proc_.scan (opts_.dbName, vols_.vinfPath (), vols_.logInfo ().release, vols_.activeLogPath ());
     bool newHold = false;
     if (gate)
       {
-	proc_.scan (opts_.dbName, vols_.vinfPath (), vols_.logInfo ().release, vols_.activeLogPath ());
 	std::string hr;
 	const bool h = proc_.holdReason (hr);
 	if (!h)
@@ -2536,7 +2568,7 @@ namespace cub_volmap
 	holdOverride_ = false;
 	newHold = false;
       }
-    if (io_.state () == 1)
+    if (io_.state () != 0)
       {
 	io_.sample (proc_.snapshot ().serverPid);
       }
@@ -2550,7 +2582,8 @@ namespace cub_volmap
 	                "\xa0\xec\xb9\xa8 \xec\x9e\xac\xea\xb0\x9c");
 	workers.wakeWorkerA ();
       }
-    if (wasHold != newHold || wasBusy != io_.isBusy () || prevSrv != proc_.serverStateName ())
+    if (wasHold != newHold || wasBusy != io_.isBusy () || prevSrv != proc_.serverStateName ()
+        || prevUtil != proc_.snapshot ().util)
       {
 	forceFull_ = true;
 	return true;
@@ -3006,7 +3039,17 @@ namespace cub_volmap
 	  }
 	lastKeyTime_ = std::chrono::steady_clock::now ();
 	workers.noteKeypress ();
-	return dispatchKey (ch, vol, workers, term, ovPg);
+	const bool keep = dispatchKey (ch, vol, workers, term, ovPg);
+	if (!keep)
+	  {
+	    return false;
+	  }
+	if (skipRedrawOnce_)
+	  {
+	    skipRedrawOnce_ = false;
+	    continue;
+	  }
+	return true;
       }
   }
 
@@ -3144,7 +3187,10 @@ namespace cub_volmap
 	                                     perPages_,
 	                                     maph_,
 	                                     sectGrid_,
-	                                     pageGrid_ };
+	                                     pageGrid_,
+	                                     ovLoading_,
+	                                     ovPageBufValid_ ? ovPageBuf_.data () : nullptr,
+	                                     ovPageBufValid_ };
 	    drilldown_.draw (dp);
 	    if (!full)
 	      {

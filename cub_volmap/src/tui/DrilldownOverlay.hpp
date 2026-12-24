@@ -73,6 +73,9 @@ namespace cub_volmap
 	int mapRows;
 	const GridWindow &sectGrid;
 	GridWindow &pageGrid;
+	bool loading = false;
+	const char *preReadPage = nullptr;
+	bool preReadValid = false;
       };
 
       void draw (const DrawParams &p);

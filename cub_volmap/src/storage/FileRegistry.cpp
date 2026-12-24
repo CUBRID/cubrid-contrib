@@ -59,7 +59,54 @@ namespace cub_volmap
     return static_cast<size_t> (h >> 20);
   }
 
-  void FileRegistry::indexPut (Table &t, int k) noexcept
+  void FileRegistry::markDirty (int idx) noexcept
+  {
+    if (!shadowActive_ || write_ != &shadow_ || idx < 0)
+      {
+	return;
+      }
+    const size_t uidx = static_cast<size_t> (idx);
+    if (uidx >= dirtyMarks_.size () || dirtyMarks_[uidx] != 0)
+      {
+	return;
+      }
+    dirtyMarks_[uidx] = 1;
+    if (dirtyIndices_.size () < dirtyIndices_.capacity ())
+      {
+	dirtyIndices_.push_back (idx);
+      }
+    else
+      {
+	indexRebuilt_ = true;
+      }
+  }
+
+  void FileRegistry::markIndexSlotDirty (size_t slot) noexcept
+  {
+    if (!shadowActive_ || write_ != &shadow_ || indexRebuilt_)
+      {
+	return;
+      }
+    if (dirtyIndexSlots_.size () < dirtyIndexSlots_.capacity ())
+      {
+	dirtyIndexSlots_.push_back (slot);
+      }
+    else
+      {
+	indexRebuilt_ = true;
+      }
+  }
+
+  void FileRegistry::clearDirtyTracking () noexcept
+  {
+    std::fill (dirtyMarks_.begin (), dirtyMarks_.end (), 0);
+    dirtyIndices_.clear ();
+    dirtyIndexSlots_.clear ();
+    indexRebuilt_ = false;
+    freeListDirty_ = false;
+  }
+
+  void FileRegistry::indexPut (Table &t, int k, FileRegistry *track) noexcept
   {
     const FileEntry &f = t.files[static_cast<size_t> (k)];
     size_t i = hashKey (f.vfid.volid, f.vfid.fileid) & t.indexMask;
@@ -72,6 +119,10 @@ namespace cub_volmap
 	t.tombstones--;
       }
     t.index[i] = k + 1;
+    if (track != nullptr)
+      {
+	track->markIndexSlotDirty (i);
+      }
   }
 
   void FileRegistry::rebuildIndex (Table &t) noexcept
@@ -133,6 +184,10 @@ namespace cub_volmap
       {
 	const int idx = write_->freeList.back ();
 	write_->freeList.pop_back ();
+	if (write_ == &shadow_)
+	  {
+	    freeListDirty_ = true;
+	  }
 	FileEntry &slot = write_->files[static_cast<size_t> (idx)];
 	slot.sects.clear ();
 	slot.hdrLsa = 0;
@@ -142,7 +197,8 @@ namespace cub_volmap
 	slot.trkSeen = 0;
 	slot.refreshedGen = 0;
 	slot.fillFromHeader (fhead);
-	indexPut (*write_, idx);
+	indexPut (*write_, idx, (write_ == &shadow_) ? this : nullptr);
+	markDirty (idx);
 	return idx;
       }
     if (writeCount () >= kMaxFiles)
@@ -164,7 +220,7 @@ namespace cub_volmap
     entry.fillFromHeader (fhead);
     const int idx = writeCount ();
     write_->files.push_back (std::move (entry));
-    indexPut (*write_, idx);
+    indexPut (*write_, idx, (write_ == &shadow_) ? this : nullptr);
     write_->pubCount.store (writeCount (), std::memory_order_release);
     return idx;
   }
@@ -179,6 +235,7 @@ namespace cub_volmap
     if (idx == write_->trackerSelf || f.isTombstone ())
       {
 	f.invalidateCache ();
+	markDirty (idx);
 	return;
       }
     if (!write_->index.empty () && f.vfid.volid >= 0)
@@ -190,6 +247,7 @@ namespace cub_volmap
 	      {
 		write_->index[i] = -1;
 		write_->tombstones++;
+		markIndexSlotDirty (i);
 		break;
 	      }
 	    i = (i + 1) & write_->indexMask;
@@ -198,9 +256,18 @@ namespace cub_volmap
     f.invalidateCache ();
     f.vfid = VFID{-1, -1};
     write_->freeList.push_back (idx);
+    if (write_ == &shadow_)
+      {
+	freeListDirty_ = true;
+      }
+    markDirty (idx);
     if (!write_->index.empty () && write_->tombstones > write_->index.size () / 4)
       {
 	rebuildIndex (*write_);
+	if (write_ == &shadow_)
+	  {
+	    indexRebuilt_ = true;
+	  }
       }
   }
 
@@ -249,6 +316,13 @@ namespace cub_volmap
 	shadow_.trackerSelf = read_.trackerSelf;
 	shadow_.overflowWarned = read_.overflowWarned;
 	shadow_.pubCount.store (n, std::memory_order_relaxed);
+	dirtyMarks_.assign (static_cast<size_t> (kMaxFiles), 0);
+	dirtyIndices_.reserve (static_cast<size_t> (kMaxFiles));
+	dirtyIndexSlots_.reserve (static_cast<size_t> (kMaxFiles) * 2);
+	dirtyIndices_.clear ();
+	dirtyIndexSlots_.clear ();
+	indexRebuilt_ = false;
+	freeListDirty_ = false;
 	write_ = &shadow_;
 	shadowActive_ = true;
 	return true;
@@ -257,6 +331,7 @@ namespace cub_volmap
       {
 	shadowActive_ = false;
 	write_ = &read_;
+	clearDirtyTracking ();
 	return false;
       }
   }
@@ -267,21 +342,67 @@ namespace cub_volmap
       {
 	return;
       }
+    const size_t oldN = read_.files.size ();
     const size_t n = shadow_.files.size ();
-    std::vector<std::vector<SectorRef>> nextSects (n);
-    for (size_t i = 0; i < n; i++)
-      {
-	nextSects[i] = shadow_.files[i].sects;
-      }
-    std::vector<int> nextFreeList = shadow_.freeList;
-    read_.files.reserve (n);
+    auto sectsEqual = [] (const std::vector<SectorRef> &a, const std::vector<SectorRef> &b) noexcept -> bool {
+      if (a.size () != b.size ())
+	{
+	  return false;
+	}
+      for (size_t k = 0; k < a.size (); k++)
+	{
+	  if (a[k].volid != b[k].volid || a[k].sectid != b[k].sectid || a[k].bitmap != b[k].bitmap)
+	    {
+	      return false;
+	    }
+	}
+      return true;
+    };
 
-    read_.files.resize (n);
-    for (size_t i = 0; i < n; i++)
+    /* Collect unique indices to copy: explicitly dirtied slots + any newly appended slots. */
+    std::vector<size_t> work;
+    work.reserve (dirtyIndices_.size () + ((n > oldN) ? (n - oldN) : 0));
+    for (int idx : dirtyIndices_)
       {
+	if (idx >= 0 && static_cast<size_t> (idx) < oldN)
+	  {
+	    work.push_back (static_cast<size_t> (idx));
+	  }
+      }
+    for (size_t i = oldN; i < n; i++)
+      {
+	work.push_back (i);
+      }
+
+    /* Pre-allocate changed sector lists and optional freeList/index before mutating read_. */
+    std::vector<std::vector<SectorRef>> nextSects (work.size ());
+    std::vector<unsigned char> sectsCopied (work.size (), 0);
+    for (size_t wi = 0; wi < work.size (); wi++)
+      {
+	const size_t i = work[wi];
+	const auto &ss = shadow_.files[i].sects;
+	if (i >= oldN || !sectsEqual (read_.files[i].sects, ss))
+	  {
+	    nextSects[wi] = ss;
+	    sectsCopied[wi] = 1;
+	  }
+      }
+    std::vector<int> nextFreeList;
+    if (freeListDirty_)
+      {
+	nextFreeList = shadow_.freeList;
+      }
+
+    size_t copiedBytes = 0;
+    read_.files.reserve (n);
+    read_.files.resize (n);
+    for (size_t wi = 0; wi < work.size (); wi++)
+      {
+	const size_t i = work[wi];
 	FileEntry &r = read_.files[i];
 	const FileEntry &s = shadow_.files[i];
-	const bool sameDesc = (!s.isTombstone () && r.vfid.volid == s.vfid.volid && r.vfid.fileid == s.vfid.fileid
+	const bool sameDesc = (i < oldN && !s.isTombstone () && r.vfid.volid == s.vfid.volid
+			       && r.vfid.fileid == s.vfid.fileid
 			       && r.descGen.load (std::memory_order_relaxed)
 				    == s.descGen.load (std::memory_order_relaxed));
 	std::string keepClass;
@@ -297,7 +418,11 @@ namespace cub_volmap
 	  }
 	r.vfid = s.vfid;
 	r.hdrLsa = s.hdrLsa;
-	r.sects.swap (nextSects[i]);
+	if (sectsCopied[wi])
+	  {
+	    r.sects.swap (nextSects[wi]);
+	    copiedBytes += r.sects.size () * sizeof (SectorRef);
+	  }
 	r.ftype = s.ftype;
 	r.classOid = s.classOid;
 	r.nPageTotal = s.nPageTotal;
@@ -324,14 +449,37 @@ namespace cub_volmap
 	    r.classNameGen = keepClassGen;
 	    r.indexNameGen = keepIndexGen;
 	  }
+	copiedBytes += sizeof (FileEntry);
       }
-    std::copy (shadow_.index.begin (), shadow_.index.end (), read_.index.begin ());
+
+    if (indexRebuilt_)
+      {
+	std::copy (shadow_.index.begin (), shadow_.index.end (), read_.index.begin ());
+	copiedBytes += shadow_.index.size () * sizeof (int);
+      }
+    else
+      {
+	for (size_t slot : dirtyIndexSlots_)
+	  {
+	    if (slot < read_.index.size () && slot < shadow_.index.size ())
+	      {
+		read_.index[slot] = shadow_.index[slot];
+		copiedBytes += sizeof (int);
+	      }
+	  }
+      }
     read_.indexMask = shadow_.indexMask;
     read_.tombstones = shadow_.tombstones;
-    read_.freeList.swap (nextFreeList);
+    if (freeListDirty_)
+      {
+	copiedBytes += nextFreeList.size () * sizeof (int);
+	read_.freeList.swap (nextFreeList);
+      }
     read_.trackerSelf = shadow_.trackerSelf;
     read_.overflowWarned = shadow_.overflowWarned;
     read_.pubCount.store (static_cast<int> (read_.files.size ()), std::memory_order_release);
+    lastCopyShadowBytes_ = copiedBytes;
+    clearDirtyTracking ();
   }
 
   void FileRegistry::commitShadow () noexcept
@@ -365,5 +513,6 @@ namespace cub_volmap
     shadow_.pubCount.store (static_cast<int> (shadow_.files.size ()), std::memory_order_relaxed);
     shadowActive_ = false;
     write_ = &read_;
+    clearDirtyTracking ();
   }
 } // namespace cub_volmap

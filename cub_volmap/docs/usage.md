@@ -326,6 +326,7 @@ cub_volmap /path/to/olddb_vinf                          # 서버 없는 장비�
   - `tools/check-proc-monitor.sh` — 유틸리티별 값 옵션 파싱 및 `_lgat` `F_GETLK` 서버 PID 매칭 검증
   - `tools/check-diskio.sh` — `/proc/diskstats` 오류 시 지표 초기화, 일시 오류 복구, PID 변경 초기화, overlayfs `/proc/<pid>/io` 독립 수집 검증
   - `tools/check-build-warnings.sh` — 개발(`g++`)·릴리스(`clang++`) 빌드 양쪽 경고 0건 검증
+  - `tools/tests/` — 리뷰 수정의 합성 볼륨 재현 테스트(`check-repros.sh`, ASan/UBSan/TSan), 바이너리 새니타이저 실행, 체인 끊김·트래커·옵션·bufmap 검사. 각 스크립트의 요구 사항은 `tools/tests/README.md`
 
 ### 바이너리 받기 (GitHub Releases)
 

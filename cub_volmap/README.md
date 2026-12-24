@@ -53,6 +53,7 @@ Additional regression check scripts in `tools/`:
 - `tools/check-proc-monitor.sh` — verifies per-utility value-option parsing and `_lgat` `F_GETLK` server PID matching
 - `tools/check-diskio.sh` — verifies `/proc/diskstats` error clearing, transient recovery, PID-change reset, and overlayfs `/proc/<pid>/io` sampling
 - `tools/check-build-warnings.sh` — verifies both dev (`g++`) and release (`clang++`) builds emit 0 warnings
+- `tools/tests/` — synthetic-volume reproducers for the review fixes (`check-repros.sh`, ASan/UBSan/TSan), sanitizer runs of the binary, chain-break / tracker / option / bufmap checks; see `tools/tests/README.md`
 
 Vendored headers in `third_party/cubrid_headers/` comprise 16 unmodified CUBRID `develop` headers (pinned commit in `HEADER_SOURCE.txt`, not a release tag), 2 generated headers (`gen/`), and 2 minimal stubs (`stub/`).
 

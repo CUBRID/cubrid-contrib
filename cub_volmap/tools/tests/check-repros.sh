@@ -137,6 +137,12 @@ done
 "$TMP/asan/repro_p1_12"
 "$CXX" $FLAGS_asan $INC "$SELF/repro_p2_4_tracker.cpp" $OBJS_asan -o "$TMP/asan/repro_p2_4_tracker"
 "$TMP/asan/repro_p2_4_tracker"
+if [ -n "${VINF:-}" ]; then
+  "$CXX" $FLAGS_asan -DCHECK_DIRTY_COPY $INC "$SELF/repro_p2_3_copy_shadow.cpp" $OBJS_asan -o "$TMP/asan/repro_p2_3_copy_shadow"
+  "$TMP/asan/repro_p2_3_copy_shadow" "$VINF"
+else
+  echo "  skip repro_p2_3_copy_shadow (set VINF=<db_vinf> to run)"
+fi
 
 if command -v valgrind >/dev/null 2>&1; then
   compile_objs vg ""
